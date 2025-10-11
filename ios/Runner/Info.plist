@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Original App Info -->
+    <key>CFBundleDevelopmentRegion</key>
+    <string>$(DEVELOPMENT_LANGUAGE)</string>
+    <key>CFBundleDisplayName</key>
+    <string>Hantikaab</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>hantikaab</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$(FLUTTER_BUILD_NAME)</string>
+    <key>CFBundleSignature</key>
+    <string>????</string>
+    <key>CFBundleVersion</key>
+    <string>$(FLUTTER_BUILD_NUMBER)</string>
+    <key>LSRequiresIPhoneOS</key>
+    <true/>
+    <key>UILaunchStoryboardName</key>
+    <string>LaunchScreen</string>
+    <key>UIMainStoryboardFile</key>
+    <string>Main</string>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+    <key>CADisableMinimumFrameDurationOnPhone</key>
+    <true/>
+    <key>UIApplicationSupportsIndirectInputEvents</key>
+    <true/>
+
+    <!-- Firebase -->
+    <key>FirebaseAppDelegateProxyEnabled</key>
+    <true/>
+
+    <!-- Permissions for features -->
+    <key>NSCameraUsageDescription</key>
+    <string>App requires camera access for photos and videos.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>App requires microphone access for audio and video recording.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>App requires access to your photo library to upload and save images.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>App requires permission to save photos to your library.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>App requires your location for map and nearby features.</string>
+    <key>NSLocationAlwaysUsageDescription</key>
+    <string>App requires your location even when the app is in background.</string>
+    <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+    <string>App requires your location for accurate features at all times.</string>
+    <key>NSUserNotificationUsageDescription</key>
+    <string>App wants to send you notifications for updates and alerts.</string>
+    <key>NSFileProviderDomainUsageDescription</key>
+    <string>App requires access to files for uploads and downloads.</string>
+
+    <!-- Background modes (for notifications, fetch) -->
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>fetch</string>
+        <string>remote-notification</string>
+    </array>
+</dict>
+</plist>

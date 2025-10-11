@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "740559619941",
+    "project_id": "hantikaab-app-ef9c7",
+    "storage_bucket": "hantikaab-app-ef9c7.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:740559619941:android:36b9e7131aab5f30ac038c",
+        "android_client_info": {
+          "package_name": "com.hantikaab.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDJ1a_hlVupfMMC6wWnTdz9BtgIrnTGUDk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -1,0 +1,73 @@
+name: hantikaab
+description: "Business management and invoicing application."
+publish_to: 'none'
+
+version: 1.0.0+6
+
+environment:
+  sdk: '>=3.2.3 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  flutter_localizations:
+    sdk: flutter
+
+  # --- Firebase (Backend & Database) ---
+  firebase_core: ^3.1.1
+  cloud_firestore: ^5.6.12
+  firebase_auth: ^5.7.0
+
+  # --- State Management ---
+  provider: ^6.1.5
+
+  # --- UI, Icons & Styling ---
+  google_fonts: ^6.2.1
+  fl_chart: ^0.68.0
+  cupertino_icons: ^1.0.8
+  flutter_vector_icons: ^2.0.0 # Main icon package
+  intl: ^0.20.2 # Using the most stable version
+  
+
+  # --- Utilities ---
+  url_launcher: ^6.3.2
+  faker: ^2.2.0
+  rxdart: ^0.28.0
+  flutter_animate: ^4.5.2
+  printing: ^5.14.2
+  pdf: ^3.11.3
+  uuid: ^4.5.1
+  image_picker: ^1.1.2
+  ionicons: ^0.2.2
+  firebase_storage: ^12.4.10
+  flutter_colorpicker: ^1.1.0
+  timeago: ^3.7.1
+  flutter_staggered_grid_view: ^0.7.0
+  auto_size_text: ^3.0.0
+  permission_handler: ^12.0.1
+  firebase_messaging: ^15.2.10
+  flutter_phone_direct_caller: ^2.2.1
+  mobile_scanner: ^5.1.1 # Or the latest version
+  shared_preferences: ^2.5.3
+  file_saver: ^0.3.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+  flutter_lints: ^4.0.0
+  rename: ^3.1.0 # Moved to dev_dependencies
+  flutter_launcher_icons: "^0.13.1" # Added the launcher icons package
+
+# Flutter Configuration Section
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icons/
+
+# App Icon Configuration Section
+flutter_launcher_icons:
+  android: "launcher_icon"
+  ios: true
+  image_path: "assets/icons/logo.png"

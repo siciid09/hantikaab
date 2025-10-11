@@ -1,0 +1,340 @@
+/*/ lib/app/screens/company_profile_screen.dart
+// NEW FILE: This screen allows users to manage their business details for invoices.
+
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/models/company_profile.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:provider/provider.dart';
+import 'package:flutter_vector_icons/flutter_vector_icons.dart';
+
+// =========================================================================
+// == SERVICE: Handles all backend logic for the Company Profile
+// =========================================================================
+class CompanyProfileService {
+  final FirebaseFirestore _db = FirebaseFirestore.instance;
+  final FirebaseStorage _storage = FirebaseStorage.instance;
+
+  // The document ID for the company profile is the same as the storeId
+  // This ensures one profile per store.
+  DocumentReference _getProfileDoc(String storeId) {
+    return _db.collection('company_profiles').doc(storeId);
+  }
+
+  Future<CompanyProfile?> getProfile(String storeId) async {
+    if (storeId.isEmpty) return null;
+    final doc = await _getProfileDoc(storeId).get();
+    if (doc.exists) {
+      return CompanyProfile.fromFirestore(doc);
+    }
+    return null;
+  }
+
+  Future<String?> _uploadLogo(File imageFile, String storeId) async {
+    try {
+      final ref = _storage.ref().child('company_logos').child('$storeId.jpg');
+      UploadTask uploadTask = ref.putFile(imageFile);
+      final snapshot = await uploadTask.whenComplete(() => {});
+      return await snapshot.ref.getDownloadURL();
+    } catch (e) {
+      print("Logo Upload Error: $e");
+      return null;
+    }
+  }
+
+  Future<void> updateProfile({
+    required String storeId,
+    required Map<String, dynamic> data,
+    File? newLogoFile,
+  }) async {
+    if (storeId.isEmpty) throw Exception("Store ID is missing.");
+
+    if (newLogoFile != null) {
+      String? logoUrl = await _uploadLogo(newLogoFile, storeId);
+      if (logoUrl != null) {
+        data['logoUrl'] = logoUrl;
+      }
+    }
+
+    // Use `set` with `merge: true` to create the document if it doesn't exist,
+    // or update it if it does. This is safer than just `update`.
+    await _getProfileDoc(storeId).set(data, SetOptions(merge: true));
+  }
+}
+
+// =========================================================================
+// == UI: The main screen widget
+// =========================================================================
+class CompanyProfileScreen extends StatefulWidget {
+  const CompanyProfileScreen({super.key});
+
+  @override
+  State<CompanyProfileScreen> createState() => _CompanyProfileScreenState();
+}
+
+class _CompanyProfileScreenState extends State<CompanyProfileScreen> {
+  final CompanyProfileService _service = CompanyProfileService();
+  final _formKey = GlobalKey<FormState>();
+
+  bool _isLoading = true;
+  bool _isSaving = false;
+  late String _storeId;
+
+  // Form Controllers
+  final _companyNameController = TextEditingController();
+  final _addressController = TextEditingController();
+  final _phoneController = TextEditingController();
+  final _emailController = TextEditingController();
+  final _footerNotesController = TextEditingController();
+
+  File? _newLogoImageFile;
+  String? _existingLogoUrl;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_isLoading) {
+      final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+      _storeId = authProvider.storeId ?? '';
+      _loadProfileData();
+    }
+  }
+
+  @override
+  void dispose() {
+    _companyNameController.dispose();
+    _addressController.dispose();
+    _phoneController.dispose();
+    _emailController.dispose();
+    _footerNotesController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadProfileData() async {
+    if (_storeId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Error: Store not found.")));
+      setState(() => _isLoading = false);
+      return;
+    }
+
+    try {
+      final profile = await _service.getProfile(_storeId);
+      if (profile != null && mounted) {
+        setState(() {
+          _companyNameController.text = profile.companyName;
+          _addressController.text = profile.address ?? '';
+          _phoneController.text = profile.phone ?? '';
+          _emailController.text = profile.email ?? '';
+          _footerNotesController.text = profile.footerNotes ?? '';
+          _existingLogoUrl = profile.logoUrl;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text("Error loading profile: $e")));
+      }
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _pickImage() async {
+    final pickedFile = await ImagePicker()
+        .pickImage(source: ImageSource.gallery, imageQuality: 80);
+    if (pickedFile != null) {
+      setState(() {
+        _newLogoImageFile = File(pickedFile.path);
+      });
+    }
+  }
+
+  Future<void> _saveProfile() async {
+    if (!_formKey.currentState!.validate()) return;
+
+    setState(() => _isSaving = true);
+
+    final profileData = {
+      'companyName': _companyNameController.text.trim(),
+      'address': _addressController.text.trim(),
+      'phone': _phoneController.text.trim(),
+      'email': _emailController.text.trim(),
+      'footerNotes': _footerNotesController.text.trim(),
+      'storeId': _storeId, // Ensure storeId is always saved
+    };
+
+    try {
+      await _service.updateProfile(
+        storeId: _storeId,
+        data: profileData,
+        newLogoFile: _newLogoImageFile,
+      );
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text("Profile updated successfully!"),
+            backgroundColor: Colors.green));
+        Navigator.of(context).pop();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text("Error updating profile: $e")));
+      }
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('Company Profile', style: GoogleFonts.poppins()),
+      ),
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : SingleChildScrollView(
+              padding: const EdgeInsets.all(16.0),
+              child: Form(
+                key: _formKey,
+                child: Column(
+                  children: [
+                    _buildSectionCard(
+                      title: "Company Logo",
+                      child: Center(
+                        child: InkWell(
+                          onTap: _pickImage,
+                          child: Container(
+                            height: 150,
+                            width: 150,
+                            decoration: BoxDecoration(
+                                color: Colors.grey[200],
+                                shape: BoxShape.circle,
+                                border:
+                                    Border.all(color: Colors.grey.shade300)),
+                            child: ClipOval(
+                              child: _newLogoImageFile != null
+                                  ? Image.file(_newLogoImageFile!,
+                                      fit: BoxFit.cover)
+                                  : (_existingLogoUrl != null
+                                      ? Image.network(
+                                          _existingLogoUrl!,
+                                          fit: BoxFit.cover,
+                                          loadingBuilder: (context, child,
+                                                  progress) =>
+                                              progress == null
+                                                  ? child
+                                                  : const Center(
+                                                      child:
+                                                          CircularProgressIndicator()),
+                                          errorBuilder:
+                                              (context, error, stackTrace) =>
+                                                  const Icon(
+                                                      Ionicons.business_outline,
+                                                      size: 60),
+                                        )
+                                      : const Icon(Ionicons.camera_outline,
+                                          size: 60)),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    _buildSectionCard(
+                      title: "Business Details",
+                      child: Column(
+                        children: [
+                          TextFormField(
+                            controller: _companyNameController,
+                            decoration: const InputDecoration(
+                                labelText: "Company Name",
+                                border: OutlineInputBorder()),
+                            validator: (v) => v!.isEmpty ? 'Required' : null,
+                          ),
+                          const SizedBox(height: 16),
+                          TextFormField(
+                            controller: _addressController,
+                            decoration: const InputDecoration(
+                                labelText: "Address",
+                                border: OutlineInputBorder()),
+                          ),
+                          const SizedBox(height: 16),
+                          TextFormField(
+                            controller: _phoneController,
+                            decoration: const InputDecoration(
+                                labelText: "Phone Number",
+                                border: OutlineInputBorder()),
+                            keyboardType: TextInputType.phone,
+                          ),
+                          const SizedBox(height: 16),
+                          TextFormField(
+                            controller: _emailController,
+                            decoration: const InputDecoration(
+                                labelText: "Email Address",
+                                border: OutlineInputBorder()),
+                            keyboardType: TextInputType.emailAddress,
+                          ),
+                          const SizedBox(height: 16),
+                          TextFormField(
+                            controller: _footerNotesController,
+                            decoration: const InputDecoration(
+                                labelText:
+                                    "Invoice Footer Notes (e.g., Thank You message)",
+                                border: OutlineInputBorder()),
+                            maxLines: 2,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 24),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        onPressed: _isSaving ? null : _saveProfile,
+                        icon: _isSaving
+                            ? const SizedBox.shrink()
+                            : const Icon(Ionicons.save_outline),
+                        label: _isSaving
+                            ? const CircularProgressIndicator(
+                                color: Colors.white)
+                            : Text("SAVE PROFILE",
+                                style: GoogleFonts.poppins(fontSize: 16)),
+                        style: ElevatedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 16)),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+    );
+  }
+
+  Widget _buildSectionCard({required String title, required Widget child}) {
+    return Card(
+      margin: const EdgeInsets.only(bottom: 16),
+      elevation: 2,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title,
+                style: GoogleFonts.poppins(
+                    fontSize: 18, fontWeight: FontWeight.w600)),
+            const Divider(height: 24),
+            child,
+          ],
+        ),
+      ),
+    );
+  }
+}
+/*///*
