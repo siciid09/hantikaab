@@ -3,15 +3,11 @@ import java.io.FileInputStream
 
 plugins {
     id("com.android.application")
-    // START: FlutterFire Configuration
     id("com.google.gms.google-services")
-    // END: FlutterFire Configuration
     id("kotlin-android")
-    // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
 
-// Load keystore properties from key.properties
 val keystorePropertiesFile = rootProject.file("key.properties")
 val keystoreProperties = Properties()
 if (keystorePropertiesFile.exists()) {
@@ -20,12 +16,13 @@ if (keystorePropertiesFile.exists()) {
 
 android {
     namespace = "com.hantikaab.app"
-    compileSdk = 35
-    ndkVersion = "29.0.13599879" // Add double quotes around the version number
+    compileSdk = 36
+    ndkVersion = "29.0.13599879"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
+        isCoreLibraryDesugaringEnabled = true    // ✅ Required for notifications plugin
     }
 
     kotlinOptions {
@@ -33,14 +30,18 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.hantikaab.app"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = 23
+        minSdk = flutter.minSdkVersion
         targetSdk = 35
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+    }
+
+    // ✅ THIS IS THE FIX FOR THE 16KB ERROR
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 
     signingConfigs {
@@ -63,4 +64,11 @@ android {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+   
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")   // ✅ Required for flutter_local_notifications
+    // 👇 ADD THIS LINE to fix the 16KB crash for real
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
 }

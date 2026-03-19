@@ -2,7 +2,7 @@ name: hantikaab
 description: "Business management and invoicing application."
 publish_to: 'none'
 
-version: 1.0.0+6
+version: 5.5.5+103
 
 environment:
   sdk: '>=3.2.3 <4.0.0'
@@ -18,6 +18,8 @@ dependencies:
   firebase_core: ^3.1.1
   cloud_firestore: ^5.6.12
   firebase_auth: ^5.7.0
+  # ✅ FIXED: Updates notifications to 16KB compatible version
+  flutter_local_notifications: ^18.0.1 
 
   # --- State Management ---
   provider: ^6.1.5
@@ -26,17 +28,21 @@ dependencies:
   google_fonts: ^6.2.1
   fl_chart: ^0.68.0
   cupertino_icons: ^1.0.8
-  flutter_vector_icons: ^2.0.0 # Main icon package
-  intl: ^0.20.2 # Using the most stable version
-  
+  flutter_vector_icons: ^2.0.0
+  intl: ^0.20.2
 
   # --- Utilities ---
   url_launcher: ^6.3.2
   faker: ^2.2.0
   rxdart: ^0.28.0
   flutter_animate: ^4.5.2
-  printing: ^5.14.2
-  pdf: ^3.11.3
+  
+  # ✅ FIXED: "pdf" version 3.11.3 is the correct latest version.
+  # "printing" 5.14.2 is the latest stable. 
+  # Note: If 16KB errors persist, they are likely inside 'printing'.
+  printing: ^5.14.2 
+  pdf: ^3.11.3 
+
   uuid: ^4.5.1
   image_picker: ^1.1.2
   ionicons: ^0.2.2
@@ -48,25 +54,37 @@ dependencies:
   permission_handler: ^12.0.1
   firebase_messaging: ^15.2.10
   flutter_phone_direct_caller: ^2.2.1
-  mobile_scanner: ^5.1.1 # Or the latest version
+ # mobile_scanner: ^3.5.0
+  mobile_scanner: ^7.1.4
+
+  # ✅ FIXED: Version 5.1.1 was broken on Android 15.
+  # Version 7.1.3+ is recommended for modern support.
+
+
   shared_preferences: ^2.5.3
   file_saver: ^0.3.1
+  gal: ^2.3.2
+  cached_network_image: ^3.4.1
+  flutter_rating_bar: ^4.0.1
+  share_plus: ^12.0.1
+  carousel_slider: ^5.1.2
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
 
   flutter_lints: ^4.0.0
-  rename: ^3.1.0 # Moved to dev_dependencies
-  flutter_launcher_icons: "^0.13.1" # Added the launcher icons package
+  rename: ^3.1.0 
+  flutter_launcher_icons: "^0.13.1" 
 
-# Flutter Configuration Section
 flutter:
   uses-material-design: true
   assets:
     - assets/icons/
+    - assets/fonts/
+  # fonts:
+  #   - family: Poppins
 
-# App Icon Configuration Section
 flutter_launcher_icons:
   android: "launcher_icon"
   ios: true

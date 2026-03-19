@@ -1,146 +1,50 @@
-// lib/screens/auth/logins.dart
-import 'package:flutter/material.dart';
-import 'package:flutter_vector_icons/flutter_vector_icons.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import 'package:hantikaab/maindash.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:provider/provider.dart';
+import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-// =========================================================================
-// == ADEEGA XAQIIRINTA (AUTH SERVICE)
-// =========================================================================
+import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/auth/registration_screen.dart';
 
-class AuthService {
-  final FirebaseAuth _auth = FirebaseAuth.instance;
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+// --- COUNTRY MODEL ---
+class CountryConfig {
+  final String name;
+  final String dialCode;
+  final String flag;
+  final String? flagUrl;
+  final int digits;
 
-  Future<String> signInWithEmail(
-      {required String email, required String password}) async {
-    try {
-      await _auth.signInWithEmailAndPassword(email: email, password: password);
-      return "Guul";
-    } on FirebaseAuthException catch (e) {
-      switch (e.code) {
-        case 'user-not-found':
-          return 'Isticmaale iimaylkan leh lama helin.';
-        case 'wrong-password':
-          return 'Erayga sirta ah waa qalad.';
-        case 'invalid-email':
-          return 'Ciwaanka iimaylku waa qalad.';
-        default:
-          return 'Qalad aan la aqoon ayaa dhacay.';
-      }
-    }
+  CountryConfig({
+    required this.name,
+    required this.dialCode,
+    required this.flag,
+    this.flagUrl,
+    required this.digits,
+  });
+
+  factory CountryConfig.somalia() {
+    return CountryConfig(
+      name: "Somalia",
+      dialCode: "252",
+      flag: "🇸🇴",
+      digits: 9,
+      flagUrl: null,
+    );
   }
 
-  Future<String> sendPasswordResetEmail({required String email}) async {
-    try {
-      await _auth.sendPasswordResetEmail(email: email);
-      return "Guul";
-    } on FirebaseAuthException catch (e) {
-      if (e.code == 'user-not-found') {
-        return 'Iimaylkan akoon laguma diiwaan gelin.';
-      }
-      return 'Qalad ayaa dhacay, fadlan isku day mar kale.';
-    }
-  }
-
-  Future<String> _generateNextReadableId() async {
-    final counterRef = _firestore.collection('counters').doc('storeCounter');
-    return _firestore.runTransaction((transaction) async {
-      final snapshot = await transaction.get(counterRef);
-      if (!snapshot.exists) {
-        transaction.set(counterRef, {'currentNumber': 1});
-        return 'STR-0001';
-      }
-      final currentNumber = (snapshot.data()?['currentNumber'] as int?) ?? 0;
-      final newNumber = currentNumber + 1;
-      transaction.update(counterRef, {'currentNumber': newNumber});
-      final formattedNumber = newNumber.toString().padLeft(4, '0');
-      return 'STR-$formattedNumber';
-    });
-  }
-
-  Future<String> signUpAndCreateBusiness({
-    required String businessName,
-    required String email,
-    required String phone,
-    required String password,
-    required String? industry,
-    required String location,
-    required List<String> currencies,
-  }) async {
-    try {
-      UserCredential userCredential =
-          await _auth.createUserWithEmailAndPassword(
-        email: email,
-        password: password,
-      );
-      User? user = userCredential.user;
-      if (user == null) {
-        return "Abuurista isticmaalaha way fashilantay. Fadlan isku day mar kale.";
-      }
-
-      DocumentReference storeDocRef = _firestore.collection('stores').doc();
-      String uniqueStoreId = storeDocRef.id;
-      String readableId = await _generateNextReadableId();
-      await storeDocRef.set({
-        'storeId': uniqueStoreId,
-        'readableId': readableId,
-        'name': businessName,
-        'category': industry,
-        'contactInfo': email,
-        'phone': phone,
-        'address': location,
-        'currencies': currencies.isEmpty ? ['USD', 'SLSH'] : currencies,
-        'primaryCurrency': currencies.isNotEmpty ? currencies.first : 'USD',
-        'ownerId': user.uid,
-        'createdAt': FieldValue.serverTimestamp(),
-        'updatedAt': FieldValue.serverTimestamp(),
-        'subscriptionType': 'trial',
-        'subscriptionExpiryDate':
-            Timestamp.fromDate(DateTime.now().add(const Duration(days: 14))),
-        'status': 'trial',
-      });
-      await _firestore.collection('users').doc(user.uid).set({
-        'name': 'Maamule',
-        'email': user.email,
-        'phone': phone,
-        'role': 'admin',
-        'storeId': uniqueStoreId,
-        'status': 'approved',
-        'createdAt': FieldValue.serverTimestamp(),
-        'lastLogin': FieldValue.serverTimestamp(),
-      });
-      await _firestore.collection('settings').add({
-        'storeId': uniqueStoreId,
-        'currency': 'USD',
-        'businessName': businessName,
-        'address': location,
-        'phone': phone,
-        'isDarkMode': false,
-        'primaryColorValue': 0xFF0955BA,
-        'currencies': currencies.isEmpty ? ['USD', 'SLSH'] : currencies,
-        'language': 'English',
-        'pushNotifications': true,
-        'emailNotifications': false,
-      });
-      return "Guul";
-    } on FirebaseAuthException catch (e) {
-      if (e.code == 'email-already-in-use') {
-        return 'Iimaylkan hore ayaa loo diiwaan geliyey.';
-      }
-      return 'Qalad ayaa dhacay xilligii diiwaan gelinta.';
-    } catch (e) {
-      return "Qalad aan la fileyn ayaa dhacay: ${e.toString()}";
-    }
+  factory CountryConfig.fromMap(Map<String, dynamic> data) {
+    return CountryConfig(
+      name: data['name'] ?? '',
+      dialCode: data['dial_code'] ?? '',
+      flag: data['flag'] ?? '🌍',
+      flagUrl: data['flag_url'],
+      digits: data['digits'] ?? 9,
+    );
   }
 }
-
-// =========================================================================
-// == UI-GA XAQIIRINTA (AUTH UI)
-// =========================================================================
 
 class AuthScreen extends StatefulWidget {
   const AuthScreen({super.key});
@@ -150,838 +54,568 @@ class AuthScreen extends StatefulWidget {
 }
 
 class _AuthScreenState extends State<AuthScreen> {
-  bool _isLoginView = true;
+  final _phoneController = TextEditingController();
+  final _passwordController = TextEditingController();
 
-  void _toggleView() {
-    setState(() {
-      _isLoginView = !_isLoginView;
+  // State
+  int _step = 0; // 0 = Phone Input, 1 = Password Input
+  bool _isLoading = false;
+  String? _inlineError;
+  bool _isPasswordVisible = false;
+
+  // Country State
+  List<CountryConfig> _countries = [];
+  late CountryConfig _selectedCountry;
+
+  // Branding Colors
+  final Color _primaryColor = const Color(0xFF0D47A1);
+  final Color _accentColor = const Color(0xFF1565C0);
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedCountry = CountryConfig.somalia();
+    _countries = [_selectedCountry];
+    _fetchCountries();
+
+    // 🛡️ THE BUSY STATE UNLOCKER (Busy-Flag Safety)
+    // Resets the UI status to 'unauthenticated' (idle) immediately.
+    // This stops the spinning button without hitting Firebase unnecessarily.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final auth = Provider.of<AppAuthProvider>(context, listen: false);
+      if (auth.status != AuthStatus.unauthenticated) {
+        auth.retryLoading();
+      }
     });
   }
 
-  @override
-  Widget build(BuildContext context) {
-    const primaryColor = Color(0xFF0955BA);
-    final backgroundColor = Theme.of(context).scaffoldBackgroundColor;
+Future<void> _fetchCountries() async {
+    try {
+      // Point directly to the single document
+      final docSnap = await FirebaseFirestore.instance
+          .collection('wadano')
+          .doc('country_list')
+          .get();
 
-    return Scaffold(
-      backgroundColor: backgroundColor,
-      body: SingleChildScrollView(
-        child: Column(
-          children: [
-            _HeaderSection(isLogin: _isLoginView, primaryColor: primaryColor),
-            Padding(
-              padding: const EdgeInsets.all(24.0),
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 400),
-                transitionBuilder: (Widget child, Animation<double> animation) {
-                  return FadeTransition(
-                    opacity: animation,
-                    child: SlideTransition(
-                      position: Tween<Offset>(
-                              begin: const Offset(0.0, 0.3), end: Offset.zero)
-                          .animate(CurvedAnimation(
-                              parent: animation, curve: Curves.easeInOut)),
-                      child: child,
-                    ),
-                  );
-                },
-                child: _isLoginView
-                    ? LoginView(
-                        key: const ValueKey('login'), onToggleView: _toggleView)
-                    : SignupView(
-                        key: const ValueKey('signup'),
-                        onToggleView: _toggleView),
-              ),
-            ),
-            _SupportSection(),
-          ],
-        ),
-      ),
-    );
-  }
-}
+      if (docSnap.exists && docSnap.data() != null) {
+        // Extract the array from the document
+        final List<dynamic> allCountries = docSnap.data()!['all_countries'] ?? [];
+        
+        final loadedCountries = allCountries.map((data) {
+          return CountryConfig.fromMap(Map<String, dynamic>.from(data));
+        }).toList();
 
-// --- Qaybaha UI-ga ---
-
-class _HeaderSection extends StatelessWidget {
-  final bool isLogin;
-  final Color primaryColor;
-  const _HeaderSection({required this.isLogin, required this.primaryColor});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      height: 250,
-      width: double.infinity,
-      decoration: BoxDecoration(
-        color: primaryColor,
-        borderRadius: const BorderRadius.only(bottomLeft: Radius.circular(50)),
-      ),
-      child: Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Icon(Ionicons.cube_outline, color: Colors.white, size: 60),
-            const SizedBox(height: 16),
-            Text("HantiKaab",
-                style: GoogleFonts.poppins(
-                    color: Colors.white,
-                    fontSize: 32,
-                    fontWeight: FontWeight.bold)),
-            const SizedBox(height: 8),
-            Text(isLogin ? "Ku soo dhawoow akoonkaaga" : "Abuur akoon ganacsi",
-                style:
-                    GoogleFonts.poppins(color: Colors.white70, fontSize: 16)),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class LoginView extends StatefulWidget {
-  final VoidCallback onToggleView;
-  const LoginView({super.key, required this.onToggleView});
-
-  @override
-  State<LoginView> createState() => _LoginViewState();
-}
-
-class _LoginViewState extends State<LoginView> {
-  final _formKey = GlobalKey<FormState>();
-  final _emailController = TextEditingController();
-  final _passwordController = TextEditingController();
-  bool _isLoading = false;
-
-  Future<void> _handleLogin() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() => _isLoading = true);
-    final authService = AuthService();
-    final result = await authService.signInWithEmail(
-      email: _emailController.text.trim(),
-      password: _passwordController.text.trim(),
-    );
-    if (mounted) {
-      if (result != "Guul") {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              backgroundColor: Colors.red,
-              content: Text("Soo geliddu way fashilantay: $result")),
-        );
+        if (mounted && loadedCountries.isNotEmpty) {
+          setState(() {
+            _countries = loadedCountries;
+            try {
+              final currentCode = _selectedCountry.dialCode;
+              _selectedCountry = _countries.firstWhere(
+                  (c) => c.dialCode == currentCode,
+                  orElse: () => _countries[0]);
+            } catch (e) {}
+          });
+        }
       }
-      setState(() => _isLoading = false);
+    } catch (e) {
+      debugPrint("Error loading countries: $e");
     }
   }
 
-  void _showForgotPasswordDialog() {
-    final emailController = TextEditingController();
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text("Dib u deji Erayga Sirta ah", style: GoogleFonts.poppins()),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              "Fadlan geli iimaylkaaga si aan kuugu soo dirno link-ga dib u dejinta.",
-              style: GoogleFonts.poppins(),
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: emailController,
-              keyboardType: TextInputType.emailAddress,
-              decoration: const InputDecoration(labelText: "Iimaylka"),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text("Jooji"),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              if (emailController.text.isEmpty) return;
-              final authService = AuthService();
-              final result = await authService.sendPasswordResetEmail(
-                  email: emailController.text.trim());
-              if (mounted) {
-                Navigator.of(context).pop();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(result == "Guul"
-                        ? "Iimaylka dib u dejinta waa la diray."
-                        : result),
-                    backgroundColor:
-                        result == "Guul" ? Colors.green : Colors.red,
-                  ),
-                );
-              }
-            },
-            child: const Text("Dir"),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // NEW: Dialog for management login confirmation
-  void _showManagementLoginDialog() {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Text("Xaqiijin", style: GoogleFonts.poppins()),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              "Ogeysiis: Kani maaha qaybta ganacsiga.",
-              style: GoogleFonts.poppins(
-                  color: Colors.red, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              "Dib u noqo haddii aad rabto inaad gasho akoonkaaga ganacsi.",
-              style: GoogleFonts.poppins(),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text("Jooji"),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.of(context).pop(); // Close the dialog
-              Navigator.of(context).push(MaterialPageRoute(
-                builder: (context) => const ManagementLoginScreen(),
-              ));
-            },
-            child: const Text("Sii Wad"),
-          ),
-        ],
-      ),
-    );
-  }
-
   @override
-  Widget build(BuildContext context) {
-    return Form(
-      key: _formKey,
-      child: Column(
-        children: [
-          _AuthTextField(
-              controller: _emailController,
-              label: "Iimaylka",
-              icon: Ionicons.mail_outline,
-              keyboardType: TextInputType.emailAddress),
-          const SizedBox(height: 16),
-          _AuthTextField(
-              controller: _passwordController,
-              label: "Erayga Sirta ah",
-              icon: Ionicons.lock_closed_outline,
-              isPassword: true),
-          const SizedBox(height: 12),
-          // MODIFIED: Wrapped in a Row
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              TextButton(
-                onPressed: _showManagementLoginDialog,
-                child: const Text("Qaybta Maamulka"),
-              ),
-              TextButton(
-                  onPressed: _showForgotPasswordDialog,
-                  child: const Text("Erayga sirta ah ma illowday?")),
-            ],
-          ),
-          const SizedBox(height: 24),
-          _AuthButton(
-              label: "Soo Gal", isLoading: _isLoading, onPressed: _handleLogin),
-          const SizedBox(height: 24),
-          _AuthToggle(isLogin: true, onToggle: widget.onToggleView),
-        ],
-      ),
-    );
+  void dispose() {
+    _phoneController.dispose();
+    _passwordController.dispose();
+    super.dispose();
   }
-}
 
-class SignupView extends StatefulWidget {
-  final VoidCallback onToggleView;
-  const SignupView({super.key, required this.onToggleView});
-  @override
-  State<SignupView> createState() => _SignupViewState();
-}
+  String get _fullPhoneNumber {
+    String rawNumber = _phoneController.text.trim();
+    if (rawNumber.startsWith('0')) {
+      rawNumber = rawNumber.substring(1);
+    }
+    return "+${_selectedCountry.dialCode}$rawNumber";
+  }
 
-class _SignupViewState extends State<SignupView> {
-  final _formKey = GlobalKey<FormState>();
-  final _businessNameController = TextEditingController();
-  final _phoneController = TextEditingController();
-  final _emailController = TextEditingController();
-  final _passwordController = TextEditingController();
-  final _locationController = TextEditingController();
-  String? _selectedIndustry;
-  List<String> _selectedCurrencies = ['USD', 'SLSH'];
-  String _selectedCountryCode = '+252';
-  bool _isLoading = false;
+  // --- ACTIONS ---
 
-  final List<String> _businessTypes = [
-    'Dharka iyo Fashion-ka',
-    'Suuq-weyn / Dukaan Raashin',
-    'Elektaroonig iyo Mobilada',
-    'Ganacsi Jumlo ah',
-    'Dukaan Tafaariiq ah',
-    'Waxyaabaha la isku Qurxiyo',
-    'Farmashi / Dukaan Daawo',
-    'Alaabta Guriga',
-    'Alaabta Carruurta',
-    'Qurxinta Guriga',
-    'Qalabka Dhismaha',
-    'Maktabad iyo Qalabka Xafiiska',
-    'Qalabka Baabuurta',
-    'Suuq Yar',
-    'Dukaanka Cuntada iyo Cabbitaanka',
-    'Wax soo saarka Beeraha',
-    'Maktabad iyo Alaab Islaami ah',
-    'Dukaanka Dahabka',
-    'Dukaan Badeecado Guud',
-  ];
+  Future<void> _openWhatsApp() async {
+    final Uri url = Uri.parse("https://wa.me/252653227084");
+    if (!await launchUrl(url, mode: LaunchMode.externalApplication)) {
+      _showError("Could not launch WhatsApp");
+    }
+  }
 
-  Future<void> _handleSignup() async {
-    if (!_formKey.currentState!.validate()) return;
-    if (_selectedIndustry == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Fadlan dooro nooca ganacsigaaga.")));
+  Future<void> _handleForgotPassword() async {
+    setState(() => _isLoading = true);
+    try {
+      await FirebaseFirestore.instance.collection('support_requests').add({
+        'phone': _fullPhoneNumber,
+        'type': 'forgot_password',
+        'status': 'pending',
+        'timestamp': FieldValue.serverTimestamp(),
+      });
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text("Hantikaab team will contact you soon.",
+                style: GoogleFonts.poppins(color: Colors.white)),
+            backgroundColor: _primaryColor,
+            duration: const Duration(seconds: 4),
+          ),
+        );
+      }
+    } catch (e) {
+      _showError("Connection error. Please try again.");
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  void _handleContinue() async {
+    setState(() => _inlineError = null);
+    final phone = _phoneController.text.trim();
+
+    if (phone.isEmpty) {
+      setState(() => _inlineError = "Please enter your mobile number");
       return;
     }
-    setState(() => _isLoading = true);
-    final authService = AuthService();
-    final result = await authService.signUpAndCreateBusiness(
-      businessName: _businessNameController.text.trim(),
-      email: _emailController.text.trim(),
-      phone: '$_selectedCountryCode${_phoneController.text.trim()}',
-      password: _passwordController.text.trim(),
-      industry: _selectedIndustry,
-      location: _locationController.text.trim(),
-      currencies: _selectedCurrencies,
-    );
-    if (mounted) {
-      if (result != "Guul") {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              backgroundColor: Colors.red,
-              content: Text("Diiwaan gelintu way fashilantay: $result")),
-        );
-      }
-      setState(() => _isLoading = false);
+
+    if (phone.length != _selectedCountry.digits) {
+      setState(() => _inlineError =
+          "Number must be ${_selectedCountry.digits} digits for ${_selectedCountry.name}");
+      return;
     }
+
+    setState(() => _isLoading = true);
+    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+
+    try {
+      bool exists = await authProvider.checkUserExists(_fullPhoneNumber);
+
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          if (exists) {
+            _step = 1;
+          } else {
+            Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) =>
+                    RegistrationScreen(initialPhone: _fullPhoneNumber),
+              ),
+            );
+          }
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _inlineError = "Connection failed. Please try again.";
+        });
+      }
+    }
+  }
+
+  void _handleLogin() async {
+    setState(() => _inlineError = null);
+    final password = _passwordController.text;
+
+    if (password.isEmpty) {
+      setState(() => _inlineError = "Please enter your password");
+      return;
+    }
+
+    setState(() => _isLoading = true);
+    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+
+    String? error =
+        await authProvider.signInWithPhonePassword(_fullPhoneNumber, password);
+
+    if (mounted) {
+      if (error != null) {
+        setState(() {
+          _isLoading = false;
+          _inlineError = "Incorrect Password. Please try again.";
+        });
+      } else {
+        try {
+          await authProvider.refreshUser();
+        } catch (e) {}
+        // Success state is handled by AuthWrapper
+      }
+    }
+  }
+
+  void _showError(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message, style: GoogleFonts.poppins(color: Colors.white)),
+        backgroundColor: Colors.red.shade700,
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    return Form(
-      key: _formKey,
-      child: Column(
+    final size = MediaQuery.of(context).size;
+    final isKeyboardOpen = MediaQuery.of(context).viewInsets.bottom > 0;
+
+    return Scaffold(
+      backgroundColor: Colors.grey[50],
+      floatingActionButton: isKeyboardOpen
+          ? null
+          : FloatingActionButton(
+              onPressed: _openWhatsApp,
+              backgroundColor: const Color(0xFF25D366),
+              child: const Icon(Ionicons.logo_whatsapp,
+                  color: Colors.white, size: 28),
+            ),
+      body: Stack(
         children: [
-          _AuthTextField(
-              controller: _businessNameController,
-              label: "Magaca Ganacsiga",
-              icon: Ionicons.business_outline),
-          const SizedBox(height: 16),
-          _BusinessTypeDropdown(
-              selectedValue: _selectedIndustry,
-              items: _businessTypes,
-              onChanged: (value) => setState(() => _selectedIndustry = value)),
-          const SizedBox(height: 16),
-          _AuthTextField(
-              controller: _emailController,
-              label: "Iimaylka Ganacsiga",
-              icon: Ionicons.mail_outline,
-              keyboardType: TextInputType.emailAddress),
-          const SizedBox(height: 16),
-          _PhoneInput(
-              controller: _phoneController,
-              selectedCountryCode: _selectedCountryCode,
-              onCountryCodeChanged: (code) =>
-                  setState(() => _selectedCountryCode = code!)),
-          const SizedBox(height: 16),
-          _AuthTextField(
-              controller: _passwordController,
-              label: "Erayga Sirta ah",
-              icon: Ionicons.lock_closed_outline,
-              isPassword: true),
-          const SizedBox(height: 16),
-          _AuthTextField(
-              controller: _locationController,
-              label: "Goobta (Ikhtiyaari)",
-              icon: Ionicons.location_outline,
-              isOptional: true),
-          const SizedBox(height: 16),
-          _CurrencySelector(
-              selectedCurrencies: _selectedCurrencies,
-              onSelectionChanged: (selected) =>
-                  setState(() => _selectedCurrencies = selected)),
-          const SizedBox(height: 24),
-          _AuthButton(
-              label: "Diiwaan Geli",
-              isLoading: _isLoading,
-              onPressed: _handleSignup),
-          const SizedBox(height: 24),
-          _AuthToggle(isLogin: false, onToggle: widget.onToggleView),
+          Container(
+            height: size.height * 0.45,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [_primaryColor, _accentColor],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
+              borderRadius: const BorderRadius.only(
+                bottomLeft: Radius.circular(40),
+                bottomRight: Radius.circular(40),
+              ),
+            ),
+          ),
+          SafeArea(
+            child: Center(
+              child: SingleChildScrollView(
+                physics: const BouncingScrollPhysics(),
+                padding: const EdgeInsets.only(
+                    left: 24, right: 24, top: 20, bottom: 40),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const SizedBox(height: 20),
+                    Container(
+                      height: 100,
+                      width: 100,
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        shape: BoxShape.circle,
+                        boxShadow: [
+                          const BoxShadow(
+                              color: Colors.black26,
+                              blurRadius: 10,
+                              offset: Offset(0, 5))
+                        ],
+                        border: Border.all(color: Colors.white, width: 3),
+                      ),
+                      child: ClipOval(
+                        child: Padding(
+                          padding: const EdgeInsets.all(15.0),
+                          child: Image.asset(
+                            'assets/icons/logo.png',
+                            fit: BoxFit.contain,
+                            errorBuilder: (c, o, s) => Icon(Ionicons.wallet,
+                                size: 40, color: _primaryColor),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 15),
+                    Text(
+                      "HANTIKAAB",
+                      style: GoogleFonts.poppins(
+                          fontSize: 28,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                          letterSpacing: 2.0,
+                          shadows: [
+                            const Shadow(
+                                color: Colors.black26,
+                                blurRadius: 10,
+                                offset: Offset(0, 2))
+                          ]),
+                    ),
+                    Text(
+                      "Business Management Solution",
+                      style: GoogleFonts.poppins(
+                          fontSize: 14, color: Colors.white.withOpacity(0.9)),
+                    ),
+                    const SizedBox(height: 40),
+                    Container(
+                      padding: const EdgeInsets.all(30),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(25),
+                        boxShadow: [
+                          BoxShadow(
+                              color: Colors.black.withOpacity(0.1),
+                              blurRadius: 20,
+                              offset: const Offset(0, 10))
+                        ],
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _step == 0 ? "Welcome!" : "Welcome Back",
+                                    style: GoogleFonts.poppins(
+                                        fontSize: 24,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.black87),
+                                  ),
+                                  const SizedBox(height: 5),
+                                  Text(
+                                    _step == 0
+                                        ? "Verify phone number"
+                                        : "Login to continue",
+                                    style: GoogleFonts.poppins(
+                                        color: Colors.grey[600], fontSize: 13),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 25),
+                          if (_step == 0)
+                            _buildCountryPhoneInput()
+                          else
+                            _buildPasswordInput(),
+                          if (_inlineError != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 10),
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.error_outline,
+                                      color: Colors.red, size: 16),
+                                  const SizedBox(width: 5),
+                                  Expanded(
+                                      child: Text(_inlineError!,
+                                          style: GoogleFonts.poppins(
+                                              color: Colors.red,
+                                              fontSize: 12))),
+                                ],
+                              ),
+                            ),
+                          const SizedBox(height: 25),
+                          SizedBox(
+                            width: double.infinity,
+                            height: 55,
+                            child: ElevatedButton(
+                              onPressed: _isLoading
+                                  ? null
+                                  : (_step == 0
+                                      ? _handleContinue
+                                      : _handleLogin),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: _primaryColor,
+                                shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(15)),
+                                elevation: 4,
+                                shadowColor: _primaryColor.withOpacity(0.4),
+                              ),
+                              child: _isLoading
+                                  ? const SizedBox(
+                                      height: 24,
+                                      width: 24,
+                                      child: CircularProgressIndicator(
+                                          color: Colors.white, strokeWidth: 2))
+                                  : Text(_step == 0 ? "CONTINUE" : "LOGIN",
+                                      style: GoogleFonts.poppins(
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w600,
+                                          color: Colors.white)),
+                            ),
+                          ),
+                          if (_step == 1)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 15),
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  TextButton(
+                                      onPressed: _openWhatsApp,
+                                      child: Text("Contact Support",
+                                          style: GoogleFonts.poppins(
+                                              color: Colors.grey,
+                                              fontSize: 12))),
+                                  TextButton(
+                                      onPressed: _handleForgotPassword,
+                                      child: Text("Forgot Password?",
+                                          style: GoogleFonts.poppins(
+                                              color: _primaryColor,
+                                              fontWeight: FontWeight.w600,
+                                              fontSize: 13))),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 30),
+                    Text("© 2026 Hantikaab. All rights reserved.",
+                        style: GoogleFonts.poppins(
+                            color: Colors.grey[400], fontSize: 12)),
+                    const SizedBox(height: 20),
+                  ],
+                ),
+              ),
+            ),
+          ),
         ],
       ),
     );
   }
-}
 
-class _AuthTextField extends StatefulWidget {
-  final String label;
-  final IconData icon;
-  final bool isPassword;
-  final bool isOptional;
-  final TextEditingController? controller;
-  final TextInputType keyboardType;
-
-  const _AuthTextField(
-      {required this.label,
-      required this.icon,
-      this.isPassword = false,
-      this.isOptional = false,
-      this.controller,
-      this.keyboardType = TextInputType.text});
-
-  @override
-  State<_AuthTextField> createState() => _AuthTextFieldState();
-}
-
-class _AuthTextFieldState extends State<_AuthTextField> {
-  bool _isObscured = true;
-
-  @override
-  Widget build(BuildContext context) {
-    return TextFormField(
-      controller: widget.controller,
-      obscureText: widget.isPassword ? _isObscured : false,
-      keyboardType: widget.keyboardType,
-      validator: (value) {
-        if (!widget.isOptional && (value == null || value.isEmpty)) {
-          return "${widget.label} waa loo baahan yahay";
-        }
-        if (widget.keyboardType == TextInputType.emailAddress &&
-            value != null &&
-            !RegExp(r"^[a-zA-Z0-9.]+@[a-zA-Z0-9]+\.[a-zA-Z]+")
-                .hasMatch(value)) {
-          return "Fadlan geli iimayl sax ah";
-        }
-        if (widget.isPassword && value != null && value.length < 6) {
-          return "Erayga sirta ah waa inuu ka koobnaadaa ugu yaraan 6 xaraf";
-        }
-        return null;
-      },
-      decoration: InputDecoration(
-        labelText: widget.label,
-        prefixIcon: Icon(widget.icon, color: const Color(0xFF0955BA)),
-        suffixIcon: widget.isPassword
-            ? IconButton(
-                icon:
-                    Icon(_isObscured ? Icons.visibility_off : Icons.visibility),
-                onPressed: () {
-                  setState(() {
-                    _isObscured = !_isObscured;
-                  });
+  Widget _buildCountryPhoneInput() {
+    return Container(
+      decoration: BoxDecoration(
+          color: Colors.grey[100], borderRadius: BorderRadius.circular(15)),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+                border: Border(right: BorderSide(color: Colors.grey.shade300))),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<CountryConfig>(
+                value: _selectedCountry,
+                icon: const Icon(Icons.arrow_drop_down, size: 20),
+                dropdownColor: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                items: _countries.map((CountryConfig country) {
+                  return DropdownMenuItem<CountryConfig>(
+                    value: country,
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 24,
+                          height: 18,
+                          child: (country.flagUrl != null &&
+                                  country.flagUrl!.isNotEmpty)
+                              ? ClipRRect(
+                                  borderRadius: BorderRadius.circular(2),
+                                  child: Image.network(country.flagUrl!,
+                                      fit: BoxFit.cover,
+                                      errorBuilder: (c, e, s) => Center(
+                                          child: Text(country.flag,
+                                              style: const TextStyle(
+                                                  fontSize: 18)))))
+                              : Center(
+                                  child: Text(country.flag,
+                                      style: const TextStyle(fontSize: 18))),
+                        ),
+                        const SizedBox(width: 8),
+                        Text("+${country.dialCode}",
+                            style: GoogleFonts.poppins(
+                                fontWeight: FontWeight.bold, fontSize: 15)),
+                      ],
+                    ),
+                  );
+                }).toList(),
+                onChanged: (v) {
+                  if (v != null)
+                    setState(() {
+                      _selectedCountry = v;
+                      _inlineError = null;
+                    });
                 },
-              )
-            : null,
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-        filled: true,
-        fillColor: Theme.of(context).cardColor,
+              ),
+            ),
+          ),
+          Expanded(
+            child: TextFormField(
+              controller: _phoneController,
+              keyboardType: TextInputType.phone,
+              autofocus: true,
+              inputFormatters: [
+                LengthLimitingTextInputFormatter(_selectedCountry.digits),
+                FilteringTextInputFormatter.digitsOnly
+              ],
+              style: GoogleFonts.poppins(
+                  fontSize: 18, fontWeight: FontWeight.w600),
+              decoration: InputDecoration(
+                  hintText: "63 4444444",
+                  hintStyle: GoogleFonts.poppins(color: Colors.grey[400]),
+                  border: InputBorder.none,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 16)),
+            ),
+          ),
+        ],
       ),
     );
   }
-}
 
-class _PhoneInput extends StatelessWidget {
-  final TextEditingController controller;
-  final String selectedCountryCode;
-  final ValueChanged<String?> onCountryCodeChanged;
-
-  const _PhoneInput(
-      {required this.controller,
-      required this.selectedCountryCode,
-      required this.onCountryCodeChanged});
-
-  @override
-  Widget build(BuildContext context) {
-    final countryCodes = ['+252', '+251', '+254', '+1', '+44'];
-    return TextFormField(
-      controller: controller,
-      keyboardType: TextInputType.phone,
-      validator: (value) => (value == null || value.isEmpty)
-          ? "Lambarka taleefanka waa loo baahan yahay"
-          : null,
-      decoration: InputDecoration(
-        labelText: "Taleefanka Ganacsiga",
-        prefixIcon: SizedBox(
-          width: 90,
+  Widget _buildPasswordInput() {
+    return Column(
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          decoration: BoxDecoration(
+              color: _primaryColor.withOpacity(0.08),
+              borderRadius: BorderRadius.circular(12)),
           child: Row(
             children: [
-              const SizedBox(width: 12),
-              DropdownButtonHideUnderline(
-                child: DropdownButton<String>(
-                  value: selectedCountryCode,
-                  items: countryCodes
-                      .map((code) =>
-                          DropdownMenuItem(value: code, child: Text(code)))
-                      .toList(),
-                  onChanged: onCountryCodeChanged,
-                ),
-              ),
+              Icon(Ionicons.phone_portrait_outline,
+                  color: _primaryColor, size: 18),
+              const SizedBox(width: 10),
+              Text(_fullPhoneNumber,
+                  style: GoogleFonts.poppins(
+                      fontWeight: FontWeight.bold,
+                      color: _primaryColor,
+                      fontSize: 15)),
+              const Spacer(),
+              InkWell(
+                  onTap: () => setState(() {
+                        _step = 0;
+                        _passwordController.clear();
+                        _inlineError = null;
+                      }),
+                  child: const Icon(Ionicons.create_outline,
+                      color: Colors.grey, size: 20)),
             ],
           ),
         ),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-        filled: true,
-        fillColor: Theme.of(context).cardColor,
-      ),
-    );
-  }
-}
-
-class _BusinessTypeDropdown extends StatelessWidget {
-  final String? selectedValue;
-  final List<String> items;
-  final ValueChanged<String?> onChanged;
-
-  const _BusinessTypeDropdown(
-      {required this.selectedValue,
-      required this.items,
-      required this.onChanged});
-
-  @override
-  Widget build(BuildContext context) {
-    return DropdownButtonFormField<String>(
-      value: selectedValue,
-      onChanged: onChanged,
-      isExpanded: true,
-      decoration: InputDecoration(
-        labelText: "Nooca Ganacsiga",
-        prefixIcon:
-            Icon(Ionicons.briefcase_outline, color: const Color(0xFF0955BA)),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-        filled: true,
-        fillColor: Theme.of(context).cardColor,
-      ),
-      items: items
-          .map((String value) => DropdownMenuItem<String>(
-              value: value,
-              child: Text(value, overflow: TextOverflow.ellipsis)))
-          .toList(),
-      validator: (value) =>
-          value == null ? 'Fadlan dooro nooca ganacsiga' : null,
-    );
-  }
-}
-
-class _CurrencySelector extends StatelessWidget {
-  final List<String> selectedCurrencies;
-  final ValueChanged<List<String>> onSelectionChanged;
-
-  const _CurrencySelector(
-      {required this.selectedCurrencies, required this.onSelectionChanged});
-
-  void _showCurrencyDialog(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (context) {
-        final allCurrencies = ['USD', 'SLSH', 'SOSH', 'BIRR', 'KSH', 'EURO'];
-        List<String> tempSelected = List.from(selectedCurrencies);
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return AlertDialog(
-              title: const Text("Dooro Lacagaha"),
-              content: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: allCurrencies.map((currency) {
-                    return CheckboxListTile(
-                      title: Text(currency),
-                      value: tempSelected.contains(currency),
-                      onChanged: (bool? selected) {
-                        setDialogState(() {
-                          if (selected == true) {
-                            tempSelected.add(currency);
-                          } else {
-                            tempSelected.remove(currency);
-                          }
-                        });
-                      },
-                    );
-                  }).toList(),
-                ),
-              ),
-              actions: [
-                TextButton(
-                    onPressed: () => Navigator.pop(context),
-                    child: const Text("Jooji")),
-                ElevatedButton(
-                    onPressed: () {
-                      onSelectionChanged(tempSelected);
-                      Navigator.pop(context);
-                    },
-                    child: const Text("Xaqiiji")),
-              ],
-            );
-          },
-        );
-      },
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: () => _showCurrencyDialog(context),
-      borderRadius: BorderRadius.circular(12),
-      child: InputDecorator(
-        decoration: InputDecoration(
-          labelText: "Lacagaha",
-          prefixIcon:
-              Icon(Ionicons.cash_outline, color: const Color(0xFF0955BA)),
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-          filled: true,
-          fillColor: Theme.of(context).cardColor,
-        ),
-        child: Text(
-            selectedCurrencies.isEmpty
-                ? "Dooro hal ama in ka badan"
-                : selectedCurrencies.join(', '),
-            style: GoogleFonts.poppins(fontSize: 16)),
-      ),
-    );
-  }
-}
-
-class _AuthButton extends StatelessWidget {
-  final String label;
-  final VoidCallback onPressed;
-  final bool isLoading;
-
-  const _AuthButton(
-      {required this.label, required this.onPressed, this.isLoading = false});
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: double.infinity,
-      child: ElevatedButton(
-        onPressed: isLoading ? null : onPressed,
-        style: ElevatedButton.styleFrom(
-          padding: const EdgeInsets.symmetric(vertical: 16),
-          backgroundColor: const Color(0xFF0955BA),
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        ),
-        child: isLoading
-            ? const SizedBox(
-                height: 24,
-                width: 24,
-                child: CircularProgressIndicator(
-                    color: Colors.white, strokeWidth: 3))
-            : Text(label,
-                style: GoogleFonts.poppins(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white)),
-      ),
-    );
-  }
-}
-
-class _AuthToggle extends StatelessWidget {
-  final bool isLogin;
-  final VoidCallback onToggle;
-
-  const _AuthToggle({required this.isLogin, required this.onToggle});
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Text(isLogin ? "Akoon ma lihid?" : "Akoon hore ma u leedahay?",
-            style: GoogleFonts.poppins(color: Colors.grey.shade700)),
-        TextButton(
-          onPressed: onToggle,
-          child: Text(isLogin ? "Is Diiwaan Geli" : "Soo Gal",
-              style: GoogleFonts.poppins(
-                  fontWeight: FontWeight.bold, color: const Color(0xFF0955BA))),
+        const SizedBox(height: 20),
+        TextFormField(
+          controller: _passwordController,
+          obscureText: !_isPasswordVisible,
+          autofocus: true,
+          style: GoogleFonts.poppins(fontSize: 18),
+          decoration: InputDecoration(
+            labelText: "Password",
+            prefixIcon: const Icon(Ionicons.lock_closed_outline),
+            suffixIcon: IconButton(
+                icon: Icon(
+                    _isPasswordVisible
+                        ? Ionicons.eye_off_outline
+                        : Ionicons.eye_outline,
+                    color: Colors.grey),
+                onPressed: () =>
+                    setState(() => _isPasswordVisible = !_isPasswordVisible)),
+            filled: true,
+            fillColor: Colors.grey[100],
+            border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(15),
+                borderSide: BorderSide.none),
+            focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(15),
+                borderSide: BorderSide(color: _primaryColor, width: 2)),
+          ),
         ),
       ],
-    );
-  }
-}
-
-class _SupportSection extends StatelessWidget {
-  Future<void> _launchWhatsApp() async {
-    const String phoneNumber = "+252653227084";
-    const String message =
-        "Asc, Waxaan u baahanahay caawimaad ku saabsan HantiKaab app.";
-    final Uri whatsappUri = Uri.parse(
-        "whatsapp://send?phone=$phoneNumber&text=${Uri.encodeComponent(message)}");
-    try {
-      if (await canLaunchUrl(whatsappUri)) {
-        await launchUrl(whatsappUri);
-      } else {
-        final Uri webUri = Uri.parse(
-            "https://wa.me/$phoneNumber?text=${Uri.encodeComponent(message)}");
-        await launchUrl(webUri, mode: LaunchMode.externalApplication);
-      }
-    } catch (e) {
-      debugPrint("WhatsApp lama furi karin: $e");
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 24.0),
-      child: TextButton.icon(
-          onPressed: _launchWhatsApp,
-          icon: const Icon(Ionicons.logo_whatsapp),
-          label: const Text("Caawimaad")),
-    );
-  }
-}
-
-// =========================================================================
-// == NEW: MANAGEMENT LOGIN SCREEN
-// =========================================================================
-
-class ManagementLoginScreen extends StatefulWidget {
-  const ManagementLoginScreen({super.key});
-
-  @override
-  State<ManagementLoginScreen> createState() => _ManagementLoginScreenState();
-}
-
-class _ManagementLoginScreenState extends State<ManagementLoginScreen> {
-  final _formKey = GlobalKey<FormState>();
-  final _emailController = TextEditingController();
-  final _passwordController = TextEditingController();
-  bool _isLoading = false;
-
-  Future<void> _handleManagementLogin() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() => _isLoading = true);
-
-    try {
-      final auth = FirebaseAuth.instance;
-      final firestore = FirebaseFirestore.instance;
-
-      // 1. Sign in the user
-      final userCredential = await auth.signInWithEmailAndPassword(
-        email: _emailController.text.trim(),
-        password: _passwordController.text.trim(),
-      );
-
-      final user = userCredential.user;
-      if (user == null) {
-        throw Exception("Login failed, user not found.");
-      }
-
-      // 2. Check the user's role in Firestore
-      final userDoc = await firestore.collection('users').doc(user.uid).get();
-
-      if (userDoc.exists && userDoc.data()?['role'] == 'app') {
-        // 3. If role is 'app', navigate to the management dashboard
-        if (mounted) {
-          Navigator.of(context).pushReplacement(MaterialPageRoute(
-            builder: (context) => const AppManagementDashboard(),
-          ));
-        }
-      } else {
-        // 4. If role is not 'app', sign out and show an error
-        await auth.signOut();
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text("You do not have permission to access this area."),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
-      }
-    } on FirebaseAuthException catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(e.message ?? "An authentication error occurred."),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(e.toString()),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _isLoading = false);
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text("Management Login", style: GoogleFonts.poppins()),
-      ),
-      body: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24.0),
-          child: Form(
-            key: _formKey,
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                const Icon(Ionicons.shield_checkmark_outline,
-                    size: 60, color: Colors.blue),
-                const SizedBox(height: 16),
-                Text("Management Area",
-                    style: GoogleFonts.poppins(
-                        fontSize: 24, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 32),
-                _AuthTextField(
-                    controller: _emailController,
-                    label: "Iimaylka",
-                    icon: Ionicons.mail_outline,
-                    keyboardType: TextInputType.emailAddress),
-                const SizedBox(height: 16),
-                _AuthTextField(
-                    controller: _passwordController,
-                    label: "Erayga Sirta ah",
-                    icon: Ionicons.lock_closed_outline,
-                    isPassword: true),
-                const SizedBox(height: 32),
-                _AuthButton(
-                  label: "Soo Gal",
-                  isLoading: _isLoading,
-                  onPressed: _handleManagementLogin,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
     );
   }
 }

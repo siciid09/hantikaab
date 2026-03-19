@@ -1,112 +1,148 @@
-// TODO Implement this library.
+// lib/app/models/sale_transaction.dart
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 
-class LineItem {
-  String productName;
-  double quantity;
-  double pricePerUnit;
-  double get itemTotal => quantity * pricePerUnit;
+class Customer {
+  final String id;
+  final String name;
+  final String phone;
+  final String? whatsapp;
+  final String? address; // Captured in add_sale.dart
+  final String? notes;
+  final Map<String, dynamic> totalOwed;
 
-  LineItem({
-    this.productName = '',
-    this.quantity = 1.0,
-    this.pricePerUnit = 0.0,
+  Customer({
+    required this.id,
+    required this.name,
+    required this.phone,
+    this.whatsapp,
+    this.address,
+    this.notes,
+    this.totalOwed = const {},
   });
 
-  Map<String, dynamic> toMap() {
+  factory Customer.fromJson(Map<String, dynamic> json, {String? id}) {
+    return Customer(
+      id: id ?? json['id'],
+      name: json['name'] ?? 'No Name',
+      phone: json['phone'] ?? 'No Phone',
+      whatsapp: json['whatsapp'],
+      address: json['address'],
+      notes: json['notes'],
+      totalOwed: json['totalOwed'] as Map<String, dynamic>? ?? {},
+    );
+  }
+
+  Map<String, dynamic> toJson() {
     return {
-      'productName': productName,
-      'quantity': quantity,
-      'pricePerUnit': pricePerUnit,
-      'itemTotal': itemTotal,
+      'id': id,
+      'name': name,
+      'phone': phone,
+      'whatsapp': whatsapp,
+      'address': address,
+      'notes': notes,
     };
   }
 }
 
 class SaleTransaction {
+  String? saleId;
   String storeId;
   String currency;
   Timestamp createdAt;
-  String? saleId;
+  List<LineItemWrapper> items;
+  List<Map<String, dynamic>> paymentDetails;
 
   String customerName;
   String customerPhone;
+  String? customerId;
   String? customerWhatsapp;
-
-  List<LineItem> items;
-
-  String paymentType;
+  String? customerAddress;
   double? amountPaid;
-  List<Map<String, dynamic>> paymentDetails;
-  String? paymentMethodNotes;
   String? description;
   String? notes;
-
-  double get totalAmount =>
-      items.fold(0.0, (sum, item) => sum + item.itemTotal);
-
-  double get amountToPay {
-    switch (paymentType) {
-      case 'dhamaan':
-        return totalAmount;
-      case 'badh':
-        return amountPaid ?? 0.0;
-      default:
-        return 0.0;
-    }
-  }
-
-  double get debtAmount {
-    final safeTotal = totalAmount < 0 ? 0.0 : totalAmount;
-    switch (paymentType) {
-      case 'dhamaan':
-        return 0.0;
-      case 'waxba':
-        return safeTotal;
-      case 'badh':
-        final paid = amountPaid ?? 0.0;
-        final debt = safeTotal - paid;
-        return debt < 0 ? 0.0 : debt;
-      default:
-        return 0.0;
-    }
-  }
+  String? salesperson;
+  String paymentStatus;
 
   SaleTransaction({
-    required this.storeId,
-    required this.currency,
-    required this.createdAt,
     this.saleId,
+    required this.storeId,
+    this.currency = 'USD',
+    required this.createdAt,
+    required this.items,
+    required this.paymentDetails,
     this.customerName = '',
     this.customerPhone = '',
+    this.customerId,
     this.customerWhatsapp,
-    this.items = const [],
-    this.paymentType = 'dhamaan',
+    this.customerAddress,
     this.amountPaid,
-    this.paymentDetails = const [],
-    this.paymentMethodNotes,
     this.description,
     this.notes,
+    this.salesperson,
+    this.paymentStatus = 'unpaid',
   });
 
-  Map<String, dynamic> toFirestore() {
+// In SaleTransaction class
+  Map<String, dynamic> toMapForApi() {
     return {
       'storeId': storeId,
-      'currency': currency,
-      'createdAt': createdAt,
-      'customerName': customerName,
-      'customerPhone': customerPhone,
-      'customerWhatsapp': customerWhatsapp,
-      'items': items.map((item) => item.toMap()).toList(),
-      'paymentType': paymentType,
-      'amountPaid': amountToPay,
-      'paymentDetails': paymentDetails,
-      'paymentMethodNotes': paymentMethodNotes,
-      'description': description,
+      'invoiceCurrency': currency,
+      'createdAt': createdAt.toDate().toIso8601String(),
+
+      // --- FIX START: Add this line ---
+      'customerName': customerName, // Snapshots the name to the root level
+      // --- FIX END ---
+
+      'items': items.map((i) => i.toMap()).toList(),
+      'paymentLines': paymentDetails,
+      'customer': {
+        'id': customerId,
+        'name': customerName,
+        'phone': customerPhone,
+        'address': customerAddress,
+      },
+      'salesperson': salesperson,
       'notes': notes,
-      'totalAmount': totalAmount,
-      'debtAmount': debtAmount,
-      'status': debtAmount > 0 ? 'debit' : 'paid',
+      'paymentStatus': paymentStatus,
+    };
+  }
+}
+
+class LineItemWrapper {
+  final String productId;
+  final String productName;
+  final double quantity;
+  final double pricePerUnit;
+  final double discount;
+  final Map<String, String>? selectedVariants;
+  final bool isManualPrice;
+  final String? warehouseName; // <--- ADDED
+  final double? costPrice; // <--- ADDED
+
+  LineItemWrapper({
+    required this.productId,
+    required this.productName,
+    required this.quantity,
+    required this.pricePerUnit,
+    this.discount = 0.0,
+    this.selectedVariants,
+    this.isManualPrice = false,
+    this.warehouseName, // <--- ADDED
+    this.costPrice, // <--- ADDED
+  });
+
+  Map<String, dynamic> toMap() {
+    return {
+      'productId': productId,
+      'productName': productName,
+      'quantity': quantity,
+      'pricePerUnit': pricePerUnit,
+      'discount': discount,
+      'selectedVariants': selectedVariants ?? {},
+      'manualPrice': isManualPrice,
+      'warehouseName': warehouseName, // Sends to API
+      'costPrice': costPrice, // Sends to API
     };
   }
 }

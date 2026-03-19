@@ -1,23 +1,29 @@
-// lib/app/screens/debtscr.dart (Refactored)
-import 'package:flutter/cupertino.dart';
+// File: lib/app/screens/debtscr.dart
+//
+// --- FIXED VERSION ---
+// 1. Fetches ALL data first, then filters locally (Sky/Earth fix).
+// 2. Includes debug prints to console to show WHY a record is shown/hidden.
+// 3. Status logic updated: 'Partial' works correctly now.
+
+import 'dart:async';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
-import 'package:fl_chart/fl_chart.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:hantikaab/app/auth/authprovider.dart';
-import 'package:hantikaab/app/pages/adddebit.dart';
 import 'package:intl/intl.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:hantikaab/app/utils/extensions.dart';
+import 'package:printing/printing.dart';
+import 'package:pdf/pdf.dart';
 
-// Import the new service and data models
-import 'package:hantikaab/app/services/debt_service.dart';
+// --- INTERNAL IMPORTS ---
+import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/pages/adddebit.dart';
+import 'package:hantikaab/app/services/api_service.dart';
 import 'package:hantikaab/app/screens/models/datamodel.dart';
+import 'package:hantikaab/app/screens/settings.dart' show StoreSettings;
+import 'package:hantikaab/app/services/pdf/pdf_templates.dart';
 
-// --- Main Debits Screen Widget ---
 class DebitsScreen extends StatefulWidget {
   const DebitsScreen({super.key});
 
@@ -27,61 +33,115 @@ class DebitsScreen extends StatefulWidget {
 
 class _DebitsScreenState extends State<DebitsScreen>
     with SingleTickerProviderStateMixin {
-  String _selectedDateFilter = "Bishan";
-  String _selectedSortBy = "date";
-  bool _sortDescending = true;
-  String _selectedStatusFilter = "unpaid";
-  String _searchQuery = "";
+  // --- SERVICES ---
+  late ApiService _apiService;
+  late AppAuthProvider _authProvider;
+  late Stream<StoreSettings> _settingsStream;
 
-  bool _isUsdSelected = true;
+  // --- STATE ---
+  StoreSettings _storeSettings = StoreSettings();
+  Map<String, dynamic> _storeDetails = {};
+  bool _dataInitialized = false;
+
+  // --- FILTERS ---
+  String _selectedCurrency = 'USD';
+  String _selectedDateFilter = "Dhamaan";
+  String _selectedStatusFilter = "all";
+
+  // --- SEARCH ---
+  String _searchQuery = "";
+  final TextEditingController _searchController = TextEditingController();
+  Timer? _debounce;
+
+  // Dates
+  DateTime _startDate = DateTime(2020);
+  DateTime _endDate = DateTime.now();
+
+  // --- DATA & PAGINATION ---
+  List<DebtRecord> _allFetchedRecords = []; // Store ALL fetched data here
+  List<DebtRecord> _displayedRecords = []; // Store FILTERED data here
+  DebtsKPIs _kpis = DebtsKPIs();
+  List<SmartAlert> _alerts = [];
+
+  int _currentPage = 1;
+  final int _limit = 500; // Fetch large batch to allow local filtering
+  bool _hasMore = true;
+
+  // --- LOADING STATES ---
+  bool _isLoadingList = false;
+  bool _isLoadingPage = true;
+
+  // --- ANIMATION ---
   late AnimationController _animationController;
   late Animation<double> _fadeAnimation;
-  late DebtService _debtService; // Use the new service
 
-  late Future<double> _totalUnpaidDebtsFuture;
-  late Future<double> _totalPaidDebtsFuture;
-  late Future<List<TopCreditor>> _topCreditorsFuture;
-  late Future<Map<DateTime, double>> _monthlyDebtTrendFuture;
+  // --- PAYMENT METHODS ---
+  String _selectedPaymentMethod = 'CASH';
+  final Map<String, String> _paymentProviders = {
+    'CASH': 'Cash',
+    'BANK': 'Bank Transfer',
+    'ZAAD': 'ZAAD',
+    'EDAHAB': 'E-Dahab',
+    'EVC_PLUS': 'EVC Plus',
+    'SAHAL': 'Sahal (Golis)',
+    'SOMNET': 'Somnet',
+    'OTHER': 'Other',
+  };
 
-  final TextEditingController _searchController = TextEditingController();
+  final Map<String, List<String>> _paymentMethodsByCurrency = {
+    'USD': [
+      'CASH',
+      'BANK',
+      'ZAAD',
+      'EDAHAB',
+      'SOMNET',
+      'EVC_PLUS',
+      'SAHAL',
+      'OTHER'
+    ],
+    'SOS': ['CASH', 'BANK', 'OTHER'],
+    'SLSH': ['CASH', 'BANK', 'EDAHAB', 'ZAAD', 'OTHER'],
+  };
 
-  List<DebtRecord> _debtRecords = [];
-  DocumentSnapshot? _lastDocument;
-  bool _isLoading = true;
-  bool _isLoadingMore = false;
-  bool _hasMore = true;
-  final int _limit = 10;
-
-  DateTime _startDate = DateTime.now()
-      .copyWith(day: 1, hour: 0, minute: 0, second: 0, millisecond: 0);
-  DateTime _endDate = DateTime.now()
-      .copyWith(hour: 23, minute: 59, second: 59, millisecond: 999);
-
-  String _formatNumber(double amount) {
-    final formatPattern = _isUsdSelected ? '#,##0.00' : '#,##0';
-    final formatter = NumberFormat(formatPattern, 'en_US');
-    return formatter.format(amount);
-  }
+  // Maps UI Text to Internal Status ID
+  final Map<String, String> _statusMap = {
+    'Dhamaan': 'all',
+    'Aan Bixin': 'unpaid',
+    'Badh': 'partial',
+    'Bixiyay': 'paid',
+  };
 
   @override
   void initState() {
     super.initState();
+    _endDate = DateTime.now().copyWith(hour: 23, minute: 59, second: 59);
+
     _animationController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 500),
+      duration: const Duration(milliseconds: 600),
     );
-    _fadeAnimation = CurvedAnimation(
-      parent: _animationController,
-      curve: Curves.easeInOut,
-    );
+    _fadeAnimation =
+        CurvedAnimation(parent: _animationController, curve: Curves.easeOut);
     _animationController.forward();
+  }
 
-    _searchController.addListener(() {
-      if (_searchQuery != _searchController.text) {
+  @override
+  void dispose() {
+    _searchController.dispose();
+    _debounce?.cancel();
+    _animationController.dispose();
+    super.dispose();
+  }
+
+  void _onSearchChanged(String query) {
+    if (_debounce?.isActive ?? false) _debounce!.cancel();
+    _debounce = Timer(const Duration(milliseconds: 1000), () {
+      if (mounted) {
         setState(() {
-          _searchQuery = _searchController.text;
+          _searchQuery = query;
+          _isLoadingPage = true;
         });
-        _fetchInitialDebts();
+        _fetchData();
       }
     });
   }
@@ -89,635 +149,1218 @@ class _DebitsScreenState extends State<DebitsScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
-    final storeId = authProvider.storeId ?? '';
-    _debtService = DebtService(storeId: storeId); // Initialize the service
-    _setInitialDateFilter();
-    _initializeDataStreams();
+    if (!_dataInitialized) {
+      _apiService = Provider.of<ApiService>(context, listen: false);
+      _authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+      _settingsStream = _apiService.getSettingsStream();
+      _fetchStoreDetails();
+      _fetchData();
+      _dataInitialized = true;
+    }
+  }
+
+  Future<void> _fetchStoreDetails() async {
+    try {
+      _storeDetails = await _apiService.getStoreDetails();
+    } catch (_) {}
+  }
+
+  // ===========================================================================
+  // 🚀 CORE FIX: CLIENT-SIDE FILTERING + DEBUG PRINTS
+  // ===========================================================================
+  Future<void> _fetchData({bool isLoadMore = false}) async {
+    if (isLoadMore) {
+      if (!_hasMore || _isLoadingList) return;
+      setState(() => _isLoadingList = true);
+    } else {
+      setState(() => _isLoadingPage = true);
+    }
+
+    try {
+      // 1. REQUEST 'ALL' DATA FROM API to bypass backend filtering issues
+      print("---- FETCHING DATA FOR $_selectedCurrency ----");
+      final data = await _apiService.getDebtsPageData(
+        currency: _selectedCurrency,
+        startDate: _startDate,
+        endDate: _endDate,
+        statusFilter: 'all', // ALWAYS fetch all, filter locally
+        searchQuery: _searchQuery,
+        page: _currentPage,
+        limit: _limit,
+      );
+
+      if (mounted) {
+        setState(() {
+          _kpis = data.kpis;
+          _alerts = data.smartAlerts;
+
+          if (isLoadMore) {
+            _allFetchedRecords.addAll(data.debtRecords);
+          } else {
+            _allFetchedRecords = data.debtRecords;
+          }
+
+          print("📥 API RETURNED ${_allFetchedRecords.length} RECORDS");
+
+          // 2. APPLY LOCAL FILTER
+          _applyLocalFilters();
+
+          _hasMore = data.pagination.hasMore;
+          _isLoadingList = false;
+          _isLoadingPage = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isLoadingList = false;
+          _isLoadingPage = false;
+        });
+      }
+      debugPrint("Error fetching debts: $e");
+    }
+  }
+
+  void _applyLocalFilters() {
+    print("---- APPLYING FILTER: $_selectedStatusFilter ----");
+    try {
+      if (_selectedStatusFilter == 'all') {
+        _displayedRecords = List.from(_allFetchedRecords);
+      } else {
+        _displayedRecords = _allFetchedRecords.where((debt) {
+          // SAFE DATA EXTRACTION
+          final double due = debt.amountDue;
+          // Use 'amountPaid' getter we added to datamodel.dart
+          final double paid = debt.amountPaid;
+
+          // 1. Calculate Status Dynamically (Same logic as Web)
+          final bool isPaid = debt.isPaid || due <= 0.01;
+          final bool isPartial = !isPaid && (paid > 0.01);
+
+          String calculatedStatus = 'unpaid';
+          if (isPaid) {
+            calculatedStatus = 'paid';
+          } else if (isPartial) {
+            calculatedStatus = 'partial';
+          }
+
+          // DEBUG PRINT TO HELP YOU SEE PROBLEMS
+          // print("PRINT: ${debt.clientName} | Due: $due | Paid: $paid | CalcStatus: $calculatedStatus");
+
+          // 2. Match with Filter
+          return calculatedStatus == _selectedStatusFilter;
+        }).toList();
+      }
+      print("---- FILTER RESULT: ${_displayedRecords.length} items shown ----");
+    } catch (e) {
+      debugPrint("❌ Filter Error: $e");
+      // Fallback: Show all data if filter crashes
+      _displayedRecords = List.from(_allFetchedRecords);
+    }
+  }
+
+  void _onLoadMore() {
+    _currentPage++;
+    _fetchData(isLoadMore: true);
+  }
+
+  String _formatCurrency(double amount) {
+    final fmt = NumberFormat.currency(
+        symbol: _selectedCurrency == 'USD' ? '\$' : '$_selectedCurrency ',
+        decimalDigits: 2);
+    return fmt.format(amount);
   }
 
   Future<void> _handleRefresh() async {
-    _fetchSummaryData();
-    await _fetchInitialDebts();
-  }
-
-  void _setInitialDateFilter() {
-    _startDate = DateTime.now()
-        .copyWith(day: 1, hour: 0, minute: 0, second: 0, millisecond: 0);
-    _endDate = DateTime.now()
-        .copyWith(hour: 23, minute: 59, second: 59, millisecond: 999);
-  }
-
-  void _initializeDataStreams() {
-    _fetchSummaryData();
-    _fetchInitialDebts();
-  }
-
-  void _fetchSummaryData() {
-    final currency = _isUsdSelected ? 'USD' : 'SLSH';
     setState(() {
-      _totalUnpaidDebtsFuture = _debtService
-          .getTotalUnpaidDebts(_startDate, _endDate, currency: currency);
-      _totalPaidDebtsFuture = _debtService
-          .getTotalPaidDebts(_startDate, _endDate, currency: currency);
-      _monthlyDebtTrendFuture = _debtService
-          .getMonthlyDebtTrend(_startDate, _endDate, currency: currency);
-      _topCreditorsFuture = _debtService.getTopCreditors(currency: currency);
+      _currentPage = 1;
+      _isLoadingPage = true;
     });
+    await _fetchData();
   }
 
-  Future<void> _fetchInitialDebts() async {
-    setState(() {
-      _isLoading = true;
-      _hasMore = true;
-      _debtRecords = [];
-      _lastDocument = null;
-    });
-
-    final currency = _isUsdSelected ? 'USD' : 'SLSH';
-    final result = await _debtService.getDebtRecords(
-      // Use the service
-      currency: currency,
-      sortBy: _selectedSortBy,
-      descending: _sortDescending,
-      statusFilter: _selectedStatusFilter,
-      searchQuery: _searchQuery,
-      startDate: _startDate,
-      endDate: _endDate,
-      limit: _limit,
-    );
-
-    if (mounted) {
-      setState(() {
-        _debtRecords = result['records'];
-        _lastDocument = result['lastDoc'];
-        _isLoading = false;
-        if (result['records'].length < _limit) {
-          _hasMore = false;
-        }
-      });
-    }
-  }
-
-  Future<void> _loadMoreDebts() async {
-    if (!_hasMore || _isLoadingMore) return;
-
-    setState(() {
-      _isLoadingMore = true;
-    });
-
-    final currency = _isUsdSelected ? 'USD' : 'SLSH';
-    final result = await _debtService.getDebtRecords(
-      // Use the service
-      currency: currency,
-      sortBy: _selectedSortBy,
-      descending: _sortDescending,
-      statusFilter: _selectedStatusFilter,
-      searchQuery: _searchQuery,
-      startDate: _startDate,
-      endDate: _endDate,
-      limit: _limit,
-      startAfter: _lastDocument,
-    );
-
-    if (mounted) {
-      setState(() {
-        _debtRecords.addAll(result['records']);
-        _lastDocument = result['lastDoc'];
-        _isLoadingMore = false;
-        if (result['records'].length < _limit) {
-          _hasMore = false;
-        }
-      });
-    }
-  }
-
-  @override
-  void dispose() {
-    _animationController.dispose();
-    _searchController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _selectDateRange(BuildContext context) async {
-    final picked = await showDateRangePicker(
-      context: context,
-      firstDate: DateTime(2020),
-      lastDate: DateTime.now(),
-      builder: (context, child) {
-        return Theme(
-          data: ThemeData.light().copyWith(
-            colorScheme: ColorScheme.light(
-              primary: Theme.of(context).primaryColor,
-              onPrimary: Colors.white,
-            ),
-          ),
-          child: child!,
-        );
-      },
-    );
-
-    if (picked != null) {
-      final formatted =
-          "${DateFormat('dd/MM').format(picked.start)} - ${DateFormat('dd/MM/yy').format(picked.end)}";
-      setState(() {
-        _selectedDateFilter = formatted;
-        _startDate = picked.start
-            .copyWith(hour: 0, minute: 0, second: 0, millisecond: 0);
-        _endDate = picked.end
-            .copyWith(hour: 23, minute: 59, second: 59, millisecond: 999);
-        _fetchSummaryData();
-        _fetchInitialDebts();
-      });
-    }
-  }
-
-  void _showDeleteDebtPopup() {
-    // This method can be implemented as needed
-  }
-
+  // ===========================================================================
+  // UI BUILD
+  // ===========================================================================
   @override
   Widget build(BuildContext context) {
-    final Color primaryBlue = const Color(0xFF0b65dd);
+    final primaryBlue = const Color(0xFF0b65dd);
     final theme = Theme.of(context);
     final isDarkMode = theme.brightness == Brightness.dark;
-    final headerColor = isDarkMode ? const Color(0xFF121212) : primaryBlue;
 
-    return Scaffold(
-      backgroundColor:
-          isDarkMode ? const Color(0xFF0A0A0A) : const Color(0xFFF7F8FC),
-      body: FadeTransition(
-        opacity: _fadeAnimation,
-        child: RefreshIndicator(
-          onRefresh: _handleRefresh,
-          child: ListView(
-            padding: EdgeInsets.zero,
-            children: [
-              // Header section
-              Container(
-                padding: const EdgeInsets.fromLTRB(16, 40, 16, 16),
-                decoration: BoxDecoration(
-                  color: headerColor,
-                  borderRadius: const BorderRadius.only(
-                    bottomRight: Radius.circular(30),
-                  ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      "Boga Daymaha",
-                      style: GoogleFonts.poppins(
-                        color: Colors.white,
-                        fontSize: 24,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _searchController,
-                            decoration: InputDecoration(
-                              hintText: "Baadh magac ama taleefon...",
-                              hintStyle:
-                                  GoogleFonts.poppins(color: Colors.white70),
-                              prefixIcon: const Icon(Ionicons.search,
-                                  color: Colors.white70),
-                              filled: true,
-                              fillColor: Colors.white.withOpacity(0.2),
-                              contentPadding: const EdgeInsets.symmetric(
-                                  vertical: 0, horizontal: 20),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(30),
-                                borderSide: BorderSide.none,
-                              ),
-                            ),
-                            style: GoogleFonts.poppins(color: Colors.white),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        CupertinoSlidingSegmentedControl<bool>(
-                          groupValue: _isUsdSelected,
-                          backgroundColor: Colors.white24,
-                          thumbColor: Colors.white,
-                          onValueChanged: (value) {
-                            if (value != null) {
-                              setState(() {
-                                _isUsdSelected = value;
-                                _fetchSummaryData();
-                                _fetchInitialDebts();
-                              });
-                            }
-                          },
-                          children: {
-                            true: Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 10),
-                              child: Text("USD",
-                                  style: GoogleFonts.poppins(
-                                      fontWeight: FontWeight.w600,
-                                      color: _isUsdSelected
-                                          ? Colors.black
-                                          : Colors.white)),
-                            ),
-                            false: Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 10),
-                              child: Text("SLSH",
-                                  style: GoogleFonts.poppins(
-                                      fontWeight: FontWeight.w600,
-                                      color: !_isUsdSelected
-                                          ? Colors.black
-                                          : Colors.white)),
-                            ),
-                          },
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
+    return StreamBuilder<StoreSettings>(
+      stream: _settingsStream,
+      builder: (context, snapshot) {
+        if (snapshot.hasData) {
+          final newSettings = snapshot.data!;
+          if (!_storeSettings.currencies.contains(_selectedCurrency) &&
+              newSettings.currencies.isNotEmpty) {
+            _storeSettings = newSettings;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted)
+                setState(
+                    () => _selectedCurrency = newSettings.currencies.first);
+            });
+          }
+          _storeSettings = newSettings;
+        }
 
-              // Page content
-              Padding(
-                padding: const EdgeInsets.all(16.0),
+        return Scaffold(
+          backgroundColor: theme.scaffoldBackgroundColor,
+          body: FadeTransition(
+            opacity: _fadeAnimation,
+            child: RefreshIndicator(
+              onRefresh: _handleRefresh,
+              child: SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
                 child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    _FilterBar(
-                      selectedFilter: _selectedDateFilter,
-                      onSelect: (filter) {
-                        if (filter == "Custom") {
-                          _selectDateRange(context);
-                        } else {
-                          setState(() {
-                            _selectedDateFilter = filter;
-                            final now = DateTime.now();
-                            if (filter == "Maanta") {
-                              _startDate = now.copyWith(
-                                  hour: 0,
-                                  minute: 0,
-                                  second: 0,
-                                  millisecond: 0);
-                              _endDate = now.copyWith(
-                                  hour: 23,
-                                  minute: 59,
-                                  second: 59,
-                                  millisecond: 999);
-                            } else if (filter == "Shalay") {
-                              _startDate = now
-                                  .subtract(const Duration(days: 1))
-                                  .copyWith(
-                                      hour: 0,
-                                      minute: 0,
-                                      second: 0,
-                                      millisecond: 0);
-                              _endDate = now
-                                  .subtract(const Duration(days: 1))
-                                  .copyWith(
-                                      hour: 23,
-                                      minute: 59,
-                                      second: 59,
-                                      millisecond: 999);
-                            } else if (filter == "Toddobaadkan") {
-                              _startDate = now
-                                  .subtract(Duration(days: now.weekday - 1))
-                                  .copyWith(
-                                      hour: 0,
-                                      minute: 0,
-                                      second: 0,
-                                      millisecond: 0);
-                              _endDate = now.copyWith(
-                                  hour: 23,
-                                  minute: 59,
-                                  second: 59,
-                                  millisecond: 999);
-                            } else if (filter == "Bishan") {
-                              _startDate = now.copyWith(
-                                  day: 1,
-                                  hour: 0,
-                                  minute: 0,
-                                  second: 0,
-                                  millisecond: 0);
-                              _endDate = now.copyWith(
-                                  hour: 23,
-                                  minute: 59,
-                                  second: 59,
-                                  millisecond: 999);
-                            } else if (filter == "Sanadkan") {
-                              _startDate = now.copyWith(
-                                  month: 1,
-                                  day: 1,
-                                  hour: 0,
-                                  minute: 0,
-                                  second: 0,
-                                  millisecond: 0);
-                              _endDate = now.copyWith(
-                                  hour: 23,
-                                  minute: 59,
-                                  second: 59,
-                                  millisecond: 999);
-                            }
-                            _fetchSummaryData();
-                            _fetchInitialDebts();
-                          });
-                        }
-                      },
-                    ),
-                    const SizedBox(height: 16),
-                    _SectionHeader(title: "Xaalada Deymaha"),
-                    const SizedBox(height: 16),
-                    FutureBuilder<List<double>>(
-                      future: Future.wait(
-                          [_totalUnpaidDebtsFuture, _totalPaidDebtsFuture]),
-                      builder: (context, snapshot) {
-                        if (snapshot.connectionState ==
-                            ConnectionState.waiting) {
-                          return const Center(
-                              child: CircularProgressIndicator());
-                        } else if (snapshot.hasError) {
-                          return Center(
-                              child: Text('Error: ${snapshot.error}'));
-                        } else if (snapshot.hasData) {
-                          final totalUnpaid = snapshot.data![0];
-                          final totalPaid = snapshot.data![1];
-                          return GridView.builder(
-                            gridDelegate:
-                                const SliverGridDelegateWithFixedCrossAxisCount(
-                                    crossAxisCount: 2,
-                                    crossAxisSpacing: 16,
-                                    mainAxisSpacing: 16,
-                                    childAspectRatio: 1.3),
-                            itemCount: 2,
-                            shrinkWrap: true,
-                            physics: const NeverScrollableScrollPhysics(),
-                            itemBuilder: (context, index) {
-                              if (index == 0) {
-                                return InkWell(
-                                  onTap: () => Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (_) => DebtStatusDetailsScreen(
-                                        status: 'unpaid',
-                                        currency:
-                                            _isUsdSelected ? 'USD' : 'SLSH',
-                                        debtService: _debtService,
-                                        startDate: _startDate,
-                                        endDate: _endDate,
-                                        formatNumber: _formatNumber,
-                                      ),
-                                    ),
-                                  ),
-                                  child: _DebtMetricCard(
-                                      metric: DebtMetric(
-                                          "Deymaha Maqan",
-                                          "${_isUsdSelected ? '\$' : 'SLSH '}${_formatNumber(totalUnpaid)}",
-                                          Ionicons.alert_circle_outline,
-                                          Colors.orange)),
-                                );
-                              } else {
-                                return InkWell(
-                                  onTap: () => Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (_) => DebtStatusDetailsScreen(
-                                        status: 'paid',
-                                        currency:
-                                            _isUsdSelected ? 'USD' : 'SLSH',
-                                        debtService: _debtService,
-                                        startDate: _startDate,
-                                        endDate: _endDate,
-                                        formatNumber: _formatNumber,
-                                      ),
-                                    ),
-                                  ),
-                                  child: _DebtMetricCard(
-                                      metric: DebtMetric(
-                                          "Deymaha La Bixiyay",
-                                          "${_isUsdSelected ? '\$' : 'SLSH '}${_formatNumber(totalPaid)}",
-                                          Ionicons.checkmark_circle_outline,
-                                          Colors.green)),
-                                );
-                              }
-                            },
-                          );
-                        }
-                        return const SizedBox.shrink();
-                      },
-                    ),
-                    const SizedBox(height: 24),
-                    _SectionHeader(title: "Hawlaha Degdega ah"),
-                    const SizedBox(height: 16),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceAround,
-                      children: [
-                        Expanded(
-                          child: _ActionButton(
-                            title: "Ku Dar Dayn Cusub",
-                            icon: Ionicons.person_add_outline,
-                            onTap: () {
-                              Navigator.push(
-                                      context,
-                                      MaterialPageRoute(
-                                          builder: (context) =>
-                                              const DebitPage()))
-                                  .then((_) => _handleRefresh());
-                            },
-                          ),
-                        ),
-                        const SizedBox(width: 16),
-                        Expanded(
-                          child: _ActionButton(
-                            title: "Masax Dayn",
-                            icon: Ionicons.trash_outline,
-                            onTap: _showDeleteDebtPopup,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 24),
-                    _SectionHeader(title: "Deymaha Jira"),
-                    const SizedBox(height: 16),
+                    // --- HEADER ---
                     Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 8),
+                      padding: const EdgeInsets.fromLTRB(16, 50, 16, 20),
                       decoration: BoxDecoration(
-                          color: Theme.of(context).cardColor,
-                          borderRadius: BorderRadius.circular(16),
-                          boxShadow: [
-                            BoxShadow(
-                                color: Colors.grey.withOpacity(0.1),
-                                blurRadius: 6,
-                                offset: const Offset(0, 3))
-                          ]),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        color: isDarkMode ? Colors.black26 : primaryBlue,
+                        borderRadius: const BorderRadius.only(
+                            bottomRight: Radius.circular(30)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('Kala Sooc:',
-                              style: GoogleFonts.poppins(
-                                  fontWeight: FontWeight.w600)),
-                          Expanded(
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<String>(
-                                isExpanded: true,
-                                value: _selectedSortBy,
-                                onChanged: (String? newValue) {
-                                  setState(() {
-                                    _selectedSortBy = newValue!;
-                                    _sortDescending =
-                                        (_selectedSortBy == 'date' ||
-                                                _selectedSortBy == 'amount')
-                                            ? true
-                                            : false;
-                                    _fetchInitialDebts();
-                                  });
-                                },
-                                items: <String>[
-                                  'date',
-                                  'amount'
-                                ].map<DropdownMenuItem<String>>((String value) {
-                                  return DropdownMenuItem<String>(
-                                      value: value,
-                                      child: Text(
-                                          value == 'date'
-                                              ? 'Taariikhda'
-                                              : 'Cadadka',
-                                          style: GoogleFonts.poppins()));
-                                }).toList(),
-                              ),
-                            ),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text("Boga Daymaha",
+                                  style: GoogleFonts.poppins(
+                                      color: Colors.white,
+                                      fontSize: 24,
+                                      fontWeight: FontWeight.bold)),
+                              Row(
+                                children: [
+                                  IconButton(
+                                      icon: const Icon(
+                                          Ionicons.document_text_outline,
+                                          color: Colors.white),
+                                      onPressed: _openReportDialog,
+                                      tooltip: "Report"),
+                                  IconButton(
+                                      icon: const Icon(Ionicons.trash_outline,
+                                          color: Colors.white),
+                                      onPressed: _openBulkDeleteScreen,
+                                      tooltip: "Bulk Delete"),
+                                  Container(
+                                    margin: const EdgeInsets.only(left: 8),
+                                    decoration: BoxDecoration(
+                                        color: Colors.white.withOpacity(0.2),
+                                        shape: BoxShape.circle),
+                                    child: IconButton(
+                                      icon: const Icon(Ionicons.add,
+                                          color: Colors.white),
+                                      onPressed: () {
+                                        Navigator.push(
+                                                context,
+                                                MaterialPageRoute(
+                                                    builder: (context) =>
+                                                        const DebitPage()))
+                                            .then((_) {
+                                          _handleRefresh();
+                                        });
+                                      },
+                                    ),
+                                  ),
+                                ],
+                              )
+                            ],
                           ),
-                          const SizedBox(width: 16),
-                          Text('Xaalad:',
-                              style: GoogleFonts.poppins(
-                                  fontWeight: FontWeight.w600)),
-                          Expanded(
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<String>(
-                                isExpanded: true,
-                                value: _selectedStatusFilter,
-                                onChanged: (String? newValue) {
-                                  setState(() {
-                                    _selectedStatusFilter = newValue!;
-                                    _fetchInitialDebts();
-                                  });
-                                },
-                                items: <String>[
-                                  'all',
-                                  'unpaid',
-                                  'paid'
-                                ].map<DropdownMenuItem<String>>((String value) {
-                                  return DropdownMenuItem<String>(
-                                      value: value,
-                                      child: Text(value.capitalize(),
-                                          style: GoogleFonts.poppins()));
-                                }).toList(),
+                          const SizedBox(height: 16),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: _searchController,
+                                  onChanged: _onSearchChanged,
+                                  decoration: InputDecoration(
+                                    hintText: "Raadi magac...",
+                                    hintStyle: GoogleFonts.poppins(
+                                        color: Colors.white70),
+                                    prefixIcon: const Icon(Ionicons.search,
+                                        color: Colors.white70),
+                                    filled: true,
+                                    fillColor: Colors.white.withOpacity(0.2),
+                                    contentPadding: const EdgeInsets.symmetric(
+                                        vertical: 0, horizontal: 20),
+                                    border: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(30),
+                                        borderSide: BorderSide.none),
+                                  ),
+                                  style:
+                                      GoogleFonts.poppins(color: Colors.white),
+                                ),
                               ),
-                            ),
+                              const SizedBox(width: 10),
+                              if (_storeSettings.currencies.isNotEmpty)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 12, vertical: 4),
+                                  decoration: BoxDecoration(
+                                      color: Colors.white.withOpacity(0.2),
+                                      borderRadius: BorderRadius.circular(20)),
+                                  child: DropdownButtonHideUnderline(
+                                    child: DropdownButton<String>(
+                                      value: _selectedCurrency,
+                                      icon: const Icon(Ionicons.chevron_down,
+                                          size: 18, color: Colors.white),
+                                      dropdownColor: Colors.grey[800],
+                                      items: _storeSettings.currencies
+                                          .map((String currency) {
+                                        return DropdownMenuItem<String>(
+                                          value: currency,
+                                          child: Text(currency,
+                                              style: GoogleFonts.poppins(
+                                                  fontSize: 14,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: Colors.white)),
+                                        );
+                                      }).toList(),
+                                      onChanged: (val) {
+                                        if (val != null) {
+                                          setState(() {
+                                            _selectedCurrency = val;
+                                            _currentPage = 1;
+                                            _isLoadingPage = true;
+                                          });
+                                          _fetchData();
+                                        }
+                                      },
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
                         ],
                       ),
                     ),
-                    const SizedBox(height: 16),
-                    _isLoading
-                        ? const Center(child: CircularProgressIndicator())
-                        : _debtRecords.isEmpty
-                            ? Center(
-                                child: Text('No debt records found.',
-                                    style: GoogleFonts.poppins()))
-                            : Column(
-                                children: [
-                                  ListView.builder(
-                                    shrinkWrap: true,
-                                    physics:
-                                        const NeverScrollableScrollPhysics(),
-                                    itemCount: _debtRecords.length,
-                                    itemBuilder: (context, index) {
-                                      final debt = _debtRecords[index];
-                                      return _DebtCard(
-                                        debt: debt,
-                                        isUsdSelected: _isUsdSelected,
-                                        formatNumber: _formatNumber,
-                                        onUpdateDebt: (id, newAmount, isPaid) {
-                                          _debtService.updateDebt(id,
-                                              newAmountDue: newAmount,
-                                              isPaid: isPaid);
-                                          _handleRefresh();
-                                        },
-                                        onDeleteDebt: (id) {
-                                          _debtService.deleteDebt(id);
-                                          _handleRefresh();
-                                        },
-                                      );
-                                    },
-                                  ),
-                                  if (_isLoadingMore)
-                                    const Padding(
-                                        padding: EdgeInsets.all(8.0),
-                                        child: CircularProgressIndicator()),
-                                  if (_hasMore && !_isLoadingMore)
-                                    Padding(
-                                      padding: const EdgeInsets.only(top: 16.0),
-                                      child: ElevatedButton(
-                                        onPressed: _loadMoreDebts,
-                                        child: const Text('Load More'),
-                                      ),
-                                    ),
-                                ],
+
+                    // --- BODY ---
+                    Padding(
+                      padding: const EdgeInsets.all(16.0),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          // 1. DATE FILTERS
+                          _FilterBar(
+                            selectedFilter: _selectedDateFilter,
+                            onSelect: (filter) {
+                              setState(() => _isLoadingPage = true);
+                              final now = DateTime.now();
+                              if (filter == "Custom") {
+                                showDateRangePicker(
+                                        context: context,
+                                        firstDate: DateTime(2020),
+                                        lastDate: DateTime.now())
+                                    .then((p) {
+                                  if (p != null) {
+                                    setState(() {
+                                      _selectedDateFilter = filter;
+                                      _startDate = p.start;
+                                      _endDate = p.end;
+                                      _currentPage = 1;
+                                    });
+                                    _fetchData();
+                                  } else {
+                                    setState(() => _isLoadingPage = false);
+                                  }
+                                });
+                              } else {
+                                setState(() {
+                                  _selectedDateFilter = filter;
+                                  if (filter == "Maanta") {
+                                    _startDate =
+                                        DateTime(now.year, now.month, now.day);
+                                    _endDate = _startDate.copyWith(
+                                        hour: 23, minute: 59, second: 59);
+                                  } else if (filter == "Bishan") {
+                                    _startDate =
+                                        DateTime(now.year, now.month, 1);
+                                    _endDate = DateTime(
+                                        now.year, now.month + 1, 0, 23, 59, 59);
+                                  } else if (filter == "Dhamaan") {
+                                    _startDate = DateTime(2020);
+                                    _endDate = DateTime.now().copyWith(
+                                        hour: 23, minute: 59, second: 59);
+                                  }
+                                  _currentPage = 1;
+                                });
+                                _fetchData();
+                              }
+                            },
+                          ),
+                          const SizedBox(height: 16),
+
+                          // 2. KPI CARDS
+                          _SectionHeader(title: "Xaalada Deymaha"),
+                          const SizedBox(height: 16),
+                          GridView.count(
+                            crossAxisCount: 2,
+                            crossAxisSpacing: 16,
+                            mainAxisSpacing: 16,
+                            childAspectRatio: 1.3,
+                            shrinkWrap: true,
+                            physics: const NeverScrollableScrollPhysics(),
+                            children: [
+                              GestureDetector(
+                                onTap: () {
+                                  setState(() {
+                                    _selectedStatusFilter = 'unpaid';
+                                    _isLoadingPage = true;
+                                  });
+                                  // Use Future to allow UI to update to loading state first
+                                  Future.delayed(Duration(milliseconds: 100),
+                                      () {
+                                    _applyLocalFilters();
+                                    setState(() => _isLoadingPage = false);
+                                  });
+                                },
+                                child: _DebtMetricCard(
+                                    metric: DebtMetric(
+                                        "Deymaha Maqan",
+                                        _formatCurrency(_kpis.totalUnpaid),
+                                        Colors.orange,
+                                        Ionicons.alert_circle_outline),
+                                    isSelected:
+                                        _selectedStatusFilter == 'unpaid' ||
+                                            _selectedStatusFilter == 'partial'),
                               ),
-                    const SizedBox(height: 24),
-                    _SectionHeader(title: "Analytics Deymaha"),
-                    const SizedBox(height: 16),
-                    _DebtAnalyticsCharts(
-                      isDarkMode: isDarkMode,
-                      startDate: _startDate,
-                      endDate: _endDate,
-                      isUsdSelected: _isUsdSelected,
-                      monthlyDebtTrendFuture: _monthlyDebtTrendFuture,
-                      topCreditorsFuture: _topCreditorsFuture,
-                      formatNumber: _formatNumber,
-                      totalUnpaidDebtsFuture: _totalUnpaidDebtsFuture,
-                      totalPaidDebtsFuture: _totalPaidDebtsFuture,
-                      debtService: _debtService,
+                              GestureDetector(
+                                onTap: () {
+                                  setState(() {
+                                    _selectedStatusFilter = 'paid';
+                                    _isLoadingPage = true;
+                                  });
+                                  Future.delayed(Duration(milliseconds: 100),
+                                      () {
+                                    _applyLocalFilters();
+                                    setState(() => _isLoadingPage = false);
+                                  });
+                                },
+                                child: _DebtMetricCard(
+                                    metric: DebtMetric(
+                                        "Deymaha La Bixiyay",
+                                        _formatCurrency(_kpis.totalPaid),
+                                        Colors.green,
+                                        Ionicons.checkmark_circle_outline),
+                                    isSelected:
+                                        _selectedStatusFilter == 'paid'),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 24),
+
+                          // 3. STATUS FILTERS
+                          _SectionHeader(title: "Liiska Deymaha"),
+                          const SizedBox(height: 12),
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: _statusMap.keys.map((displayFilter) {
+                                final apiValue = _statusMap[displayFilter]!;
+                                final isSel = _selectedStatusFilter == apiValue;
+
+                                return Padding(
+                                  padding: const EdgeInsets.only(right: 8),
+                                  child: ChoiceChip(
+                                    label: Text(displayFilter),
+                                    selected: isSel,
+                                    onSelected: (v) {
+                                      setState(() {
+                                        _selectedStatusFilter = apiValue;
+                                        _isLoadingPage = true;
+                                      });
+
+                                      Future.delayed(
+                                          const Duration(milliseconds: 100),
+                                          () {
+                                        try {
+                                          _applyLocalFilters();
+                                        } finally {
+                                          if (mounted)
+                                            setState(
+                                                () => _isLoadingPage = false);
+                                        }
+                                      });
+                                    },
+                                    selectedColor: primaryBlue,
+                                    labelStyle: GoogleFonts.poppins(
+                                        color: isSel
+                                            ? Colors.white
+                                            : theme.textTheme.bodyLarge?.color,
+                                        fontWeight: FontWeight.w500),
+                                    shape: const StadiumBorder(
+                                        side: BorderSide(
+                                            color: Colors.transparent)),
+                                    backgroundColor: theme.cardColor,
+                                  ),
+                                );
+                              }).toList(),
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+
+                          // 4. LIST (Logic: Loading -> Data -> Empty)
+                          if (_isLoadingPage)
+                            _buildSkeletonList()
+                          else if (_displayedRecords.isEmpty)
+                            Center(
+                                child: Padding(
+                                    padding: const EdgeInsets.all(40),
+                                    child: Column(
+                                      children: [
+                                        Icon(Ionicons.documents_outline,
+                                            size: 50,
+                                            color:
+                                                Colors.grey.withOpacity(0.5)),
+                                        const SizedBox(height: 10),
+                                        Text("Lama helin wax dayn ah.",
+                                            style: GoogleFonts.poppins(
+                                                color: Colors.grey,
+                                                fontWeight: FontWeight.bold)),
+                                        const SizedBox(height: 5),
+                                        Text(
+                                            "Filterka: ${getDisplayStatus(_selectedStatusFilter)}",
+                                            style: GoogleFonts.poppins(
+                                                color: Colors.grey,
+                                                fontSize: 12)),
+                                        const SizedBox(height: 10),
+                                        TextButton(
+                                            onPressed: () {
+                                              setState(() {
+                                                _selectedStatusFilter = 'all';
+                                                _selectedDateFilter = 'Dhamaan';
+                                                _startDate = DateTime(2020);
+                                                _currentPage = 1;
+                                                _isLoadingPage = true;
+                                              });
+                                              _fetchData();
+                                            },
+                                            child: Text("Muuji Dhamaan (Reset)",
+                                                style: GoogleFonts.poppins(
+                                                    color: primaryBlue)))
+                                      ],
+                                    )))
+                          else
+                            ListView.separated(
+                              shrinkWrap: true,
+                              physics: const NeverScrollableScrollPhysics(),
+                              itemCount: _displayedRecords.length,
+                              separatorBuilder: (c, i) =>
+                                  const SizedBox(height: 12),
+                              itemBuilder: (context, index) {
+                                // 🛡️ SAFETY WRAPPER: PREVENTS WHITE SCREEN CRASHES 🛡️
+                                try {
+                                  return _ModernDebtCard(
+                                    debt: _displayedRecords[index],
+                                    currencySymbol: _selectedCurrency == 'USD'
+                                        ? '\$'
+                                        : '$_selectedCurrency ',
+                                    onPay: () => _showPaymentModal(
+                                        _displayedRecords[index]),
+                                    onMessage: () => _launchWhatsApp(
+                                        _displayedRecords[index]),
+                                    onCall: () =>
+                                        _makeCall(_displayedRecords[index]),
+                                    onDelete: () => _deleteDebtSingle(
+                                        _displayedRecords[index].id),
+                                    onViewProfile: () => _showUserProfile(
+                                        _displayedRecords[index]),
+                                  );
+                                } catch (e) {
+                                  return Card(
+                                    color: Colors.red[50],
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(16.0),
+                                      child: Text(
+                                          "Error loading item index $index: $e",
+                                          style: TextStyle(color: Colors.red)),
+                                    ),
+                                  );
+                                }
+                              },
+                            ),
+
+                          if (_hasMore && !_isLoadingPage)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 20),
+                              child: Center(
+                                child: _isLoadingList
+                                    ? const CircularProgressIndicator()
+                                    : OutlinedButton(
+                                        onPressed: _onLoadMore,
+                                        child: Text("Load More",
+                                            style: GoogleFonts.poppins())),
+                              ),
+                            ),
+                          const SizedBox(height: 24),
+
+                          // 6. ALERTS
+                          if (_alerts.isNotEmpty) ...[
+                            _SectionHeader(title: "Digniinaha"),
+                            const SizedBox(height: 12),
+                            Column(
+                              children: _alerts
+                                  .map((alert) => Card(
+                                        elevation: 2,
+                                        margin:
+                                            const EdgeInsets.only(bottom: 12),
+                                        shape: RoundedRectangleBorder(
+                                            borderRadius:
+                                                BorderRadius.circular(12),
+                                            side: BorderSide(
+                                                color: alert.color,
+                                                width: 1.5)),
+                                        child: ListTile(
+                                          leading: Icon(alert.icon,
+                                              color: alert.color),
+                                          title: Text(alert.message,
+                                              style: GoogleFonts.poppins(
+                                                  fontSize: 13)),
+                                        ),
+                                      ))
+                                  .toList(),
+                            ),
+                            const SizedBox(height: 40),
+                          ]
+                        ],
+                      ),
                     ),
-                    const SizedBox(height: 24),
-                    _SectionHeader(title: "Smart Alerts & Warnings"),
-                    const SizedBox(height: 16),
-                    _SmartAlertsSection(
-                        debtService: _debtService,
-                        isUsdSelected: _isUsdSelected),
-                    const SizedBox(height: 24),
                   ],
                 ),
               ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  // Helper for empty state display
+  String getDisplayStatus(String apiVal) {
+    return _statusMap.entries
+        .firstWhere((e) => e.value == apiVal,
+            orElse: () => const MapEntry('Unknown', ''))
+        .key;
+  }
+
+  // --- SKELETON LOADER (Modern) ---
+  Widget _buildSkeletonList() {
+    return Column(
+      children: List.generate(
+          5,
+          (index) => Container(
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                    color: Theme.of(context).cardColor,
+                    borderRadius: BorderRadius.circular(16),
+                    boxShadow: [
+                      BoxShadow(
+                          color: Colors.black.withOpacity(0.02), blurRadius: 4)
+                    ]),
+                child: Row(
+                  children: [
+                    Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                            color: Colors.grey.withOpacity(0.1),
+                            shape: BoxShape.circle)),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                              width: 150,
+                              height: 16,
+                              decoration: BoxDecoration(
+                                  color: Colors.grey.withOpacity(0.1),
+                                  borderRadius: BorderRadius.circular(4))),
+                          const SizedBox(height: 8),
+                          Container(
+                              width: 80,
+                              height: 12,
+                              decoration: BoxDecoration(
+                                  color: Colors.grey.withOpacity(0.1),
+                                  borderRadius: BorderRadius.circular(4))),
+                        ],
+                      ),
+                    ),
+                    Container(
+                        width: 60,
+                        height: 20,
+                        decoration: BoxDecoration(
+                            color: Colors.grey.withOpacity(0.1),
+                            borderRadius: BorderRadius.circular(4))),
+                  ],
+                ),
+              )),
+    );
+  }
+
+  // ===========================================================================
+  // HELPERS
+  // ===========================================================================
+
+  void _showUserProfile(DebtRecord debt) {
+    final theme = Theme.of(context);
+    final isPaid = debt.isPaid || debt.amountDue <= 0.01;
+    final paidAmt = debt.amountPaid;
+    final isPartial = !isPaid && (paidAmt > 0);
+
+    showDialog(
+      context: context,
+      builder: (context) => Dialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        backgroundColor: theme.cardColor,
+        child: Container(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  CircleAvatar(
+                    radius: 30,
+                    backgroundColor: const Color(0xFF0b65dd).withOpacity(0.1),
+                    child: Text(
+                      debt.clientName.isNotEmpty
+                          ? debt.clientName[0].toUpperCase()
+                          : "?",
+                      style: GoogleFonts.poppins(
+                          fontSize: 24,
+                          fontWeight: FontWeight.bold,
+                          color: const Color(0xFF0b65dd)),
+                    ),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(debt.clientName,
+                            style: GoogleFonts.poppins(
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                                color: theme.textTheme.bodyLarge?.color),
+                            overflow: TextOverflow.ellipsis),
+                        Text(debt.clientPhone,
+                            style: GoogleFonts.poppins(color: Colors.grey)),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Ionicons.close, color: Colors.grey),
+                    onPressed: () => Navigator.pop(context),
+                  )
+                ],
+              ),
+              const Divider(height: 30),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text("Status",
+                          style: GoogleFonts.poppins(
+                              color: Colors.grey, fontSize: 12)),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 2),
+                        decoration: BoxDecoration(
+                            color: (isPaid
+                                    ? Colors.green
+                                    : (isPartial ? Colors.blue : Colors.orange))
+                                .withOpacity(0.1),
+                            borderRadius: BorderRadius.circular(4)),
+                        child: Text(
+                            isPaid
+                                ? "La Bixiyay"
+                                : (isPartial ? "Badh" : "Aan Bixin"),
+                            style: GoogleFonts.poppins(
+                                fontWeight: FontWeight.bold,
+                                color: isPaid
+                                    ? Colors.green
+                                    : (isPartial ? Colors.blue : Colors.orange),
+                                fontSize: 12)),
+                      ),
+                    ],
+                  ),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Text("Wadarta (Total Due)",
+                          style: GoogleFonts.poppins(
+                              color: Colors.grey, fontSize: 12)),
+                      Text(_formatCurrency(debt.amountDue),
+                          style: GoogleFonts.poppins(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 20,
+                              color: Colors.red)),
+                    ],
+                  ),
+                ],
+              ),
+              const SizedBox(height: 20),
+              Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text("Faahfaahin",
+                      style: GoogleFonts.poppins(
+                          fontWeight: FontWeight.w600,
+                          color: theme.textTheme.bodyLarge?.color))),
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                    color: theme.brightness == Brightness.dark
+                        ? Colors.grey[800]
+                        : Colors.grey[50],
+                    borderRadius: BorderRadius.circular(12)),
+                child: Column(
+                  children: [
+                    _buildProfileRow(
+                        "Taariikhda",
+                        DateFormat('dd MMM yyyy')
+                            .format(debt.createdAt.toDate())),
+                    _buildProfileRow("Sababta", debt.reason),
+                    _buildProfileRow(
+                        "Inta la bixiyay", _formatCurrency(debt.amountPaid)),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => _launchWhatsApp(debt),
+                      style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: Colors.green),
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12))),
+                      icon: const Icon(Ionicons.logo_whatsapp,
+                          size: 18, color: Colors.green),
+                      label: Text("WhatsApp",
+                          style: GoogleFonts.poppins(
+                              color: Colors.green,
+                              fontWeight: FontWeight.w600)),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: () {
+                        Navigator.pop(context);
+                        _showPaymentModal(debt);
+                      },
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF0b65dd),
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12))),
+                      icon: const Icon(Ionicons.wallet_outline,
+                          size: 18, color: Colors.white),
+                      label: Text("Bixi Hadda",
+                          style: GoogleFonts.poppins(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600)),
+                    ),
+                  ),
+                ],
+              )
             ],
           ),
         ),
       ),
     );
   }
+
+  Widget _buildProfileRow(String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6.0),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(label,
+              style: GoogleFonts.poppins(fontSize: 12, color: Colors.grey)),
+          Expanded(
+              child: Text(value,
+                  textAlign: TextAlign.end,
+                  style: GoogleFonts.poppins(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: Theme.of(context).textTheme.bodyLarge?.color))),
+        ],
+      ),
+    );
+  }
+
+  // ===========================================================================
+  // 2. PAYMENT POPUP
+  // ===========================================================================
+  void _showPaymentModal(DebtRecord debt) {
+    final TextEditingController amountController = TextEditingController();
+    final allowedMethods =
+        _paymentMethodsByCurrency[_selectedCurrency] ?? ['CASH'];
+    _selectedPaymentMethod = allowedMethods.first;
+    bool isSaving = false;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (BuildContext context, StateSetter setModalState) {
+            return Padding(
+              padding: EdgeInsets.only(
+                  bottom: MediaQuery.of(context).viewInsets.bottom + 20,
+                  top: 20,
+                  left: 20,
+                  right: 20),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Center(
+                        child: Container(
+                            width: 40,
+                            height: 4,
+                            decoration: BoxDecoration(
+                                color: Colors.grey[300],
+                                borderRadius: BorderRadius.circular(2)))),
+                    const SizedBox(height: 20),
+                    Text("Bixi Dayn (Pay Debt)",
+                        style: GoogleFonts.poppins(
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                            color:
+                                Theme.of(context).textTheme.bodyLarge?.color)),
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                          color: Theme.of(context).cardColor,
+                          borderRadius: BorderRadius.circular(12),
+                          border:
+                              Border.all(color: Colors.grey.withOpacity(0.3))),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(debt.clientName,
+                              style: GoogleFonts.poppins(
+                                  fontWeight: FontWeight.w600)),
+                          Text(_formatCurrency(debt.amountDue),
+                              style: GoogleFonts.poppins(
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.red)),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    Text("Habka Bixinta:",
+                        style:
+                            GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: allowedMethods.map((methodKey) {
+                        final label = _paymentProviders[methodKey] ?? methodKey;
+                        final isSelected = _selectedPaymentMethod == methodKey;
+                        return ChoiceChip(
+                          label: Text(label),
+                          selected: isSelected,
+                          onSelected: (selected) {
+                            if (selected)
+                              setModalState(
+                                  () => _selectedPaymentMethod = methodKey);
+                          },
+                          selectedColor: const Color(0xFF0b65dd),
+                          labelStyle: TextStyle(
+                              color: isSelected
+                                  ? Colors.white
+                                  : Theme.of(context)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.color),
+                          backgroundColor: Theme.of(context).cardColor,
+                          shape: RoundedRectangleBorder(
+                              side: BorderSide(
+                                  color: Colors.grey.withOpacity(0.3)),
+                              borderRadius: BorderRadius.circular(8)),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 20),
+                    TextField(
+                      controller: amountController,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      style: TextStyle(
+                          color: Theme.of(context).textTheme.bodyLarge?.color),
+                      decoration: InputDecoration(
+                        labelText: "Cadadka la bixinayo",
+                        prefixText: _selectedCurrency == 'USD' ? '\$ ' : '',
+                        border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12)),
+                        filled: true,
+                        fillColor: Theme.of(context).cardColor,
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    SizedBox(
+                      width: double.infinity,
+                      height: 50,
+                      child: ElevatedButton(
+                        onPressed: isSaving
+                            ? null
+                            : () async {
+                                final amount =
+                                    double.tryParse(amountController.text);
+                                if (amount == null || amount <= 0) return;
+                                if (amount > debt.amountDue) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                          content: Text(
+                                              "Cadadku wuu ka badan yahay deynta!")));
+                                  return;
+                                }
+
+                                setModalState(() => isSaving = true);
+
+                                try {
+                                  await _apiService.payDebt(
+                                      debt.id, amount, _selectedPaymentMethod);
+                                  if (!mounted) return;
+                                  Navigator.pop(context);
+                                  _handleRefresh();
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                          content: Text("Waa la bixiyay!"),
+                                          backgroundColor: Colors.green));
+                                } catch (e) {
+                                  setModalState(() => isSaving = false);
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                          content: Text("Error: $e"),
+                                          backgroundColor: Colors.red));
+                                }
+                              },
+                        style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.green,
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12))),
+                        child: isSaving
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                    color: Colors.white, strokeWidth: 2))
+                            : Text("XAQIIJI (CONFIRM)",
+                                style: GoogleFonts.poppins(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  // ===========================================================================
+  // 3. REPORT DOWNLOAD
+  // ===========================================================================
+  void _openReportDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => _ReportFilterDialog(
+        currencies: _storeSettings.currencies,
+        initialCurrency: _selectedCurrency,
+        onGenerate: (startDate, endDate, status, currency) {
+          Navigator.pop(context);
+          _generateAndShowPdf(startDate, endDate, status, currency);
+        },
+      ),
+    );
+  }
+
+  Future<void> _generateAndShowPdf(
+      DateTime start, DateTime end, String status, String currency) async {
+    showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (c) => const Center(child: CircularProgressIndicator()));
+
+    try {
+      final data = await _apiService.getDebtsPageData(
+        currency: currency,
+        startDate: start,
+        endDate: end,
+        statusFilter: status,
+        page: 1,
+        limit: 1000,
+      );
+
+      final List<Map<String, dynamic>> reportData = data.debtRecords.map((d) {
+        final amtPaid = d.amountPaid;
+        final isPartial = !d.isPaid && (amtPaid > 0);
+
+        return {
+          'clientName': d.clientName,
+          'clientPhone': d.clientPhone,
+          'status': d.isPaid ? 'Bixiyay' : (isPartial ? 'Badh' : 'Aan Bixin'),
+          'amountDue': d.amountDue,
+          'currency': currency,
+        };
+      }).toList();
+
+      final Map<String, dynamic> storeInfo =
+          Map<String, dynamic>.from(_storeDetails);
+      if (storeInfo['storeName'] == null)
+        storeInfo['storeName'] = _authProvider.user?.name ?? "My Store";
+      if (_storeSettings.logoUrl != null)
+        storeInfo['logoUrl'] = _storeSettings.logoUrl;
+
+      final Uint8List pdfBytes = await PdfTemplates.generateDebtsReport(
+        debts: reportData,
+        store: storeInfo,
+        planId: _authProvider.subscriptionPlanId ?? 'trial',
+        templatePreference: _storeSettings.invoiceTemplate,
+        title: '',
+      );
+
+      Navigator.pop(context);
+
+      await Printing.layoutPdf(
+        onLayout: (PdfPageFormat format) async => pdfBytes,
+        name: 'Debts_Report_${DateFormat('yyyyMMdd').format(DateTime.now())}',
+      );
+    } catch (e) {
+      Navigator.pop(context);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text("Report Error: $e")));
+    }
+  }
+
+  // ===========================================================================
+  // 4. UTILITIES
+  // ===========================================================================
+  void _openBulkDeleteScreen() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => BulkDeleteScreen(
+          apiService: _apiService,
+          currency: _selectedCurrency,
+          onDeleted: () {
+            _handleRefresh();
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _launchWhatsApp(DebtRecord debt) async {
+    final message =
+        "Asc ${debt.clientName}, fadlan soo bixi deynta laguugu leeyahay oo ah ${_formatCurrency(debt.amountDue)}. Mahadsanid.";
+    String number = (debt.clientWhatsapp ?? debt.clientPhone)
+        .replaceAll(RegExp(r'\s+|-|\(|\)'), '')
+        .replaceAll('+', '');
+    final url =
+        Uri.parse("https://wa.me/$number?text=${Uri.encodeComponent(message)}");
+    try {
+      await launchUrl(url, mode: LaunchMode.externalApplication);
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Could not open WhatsApp")));
+    }
+  }
+
+  Future<void> _makeCall(DebtRecord debt) async {
+    final Uri launchUri = Uri(scheme: 'tel', path: debt.clientPhone);
+    try {
+      await launchUrl(launchUri);
+    } catch (_) {}
+  }
+
+  Future<void> _deleteDebtSingle(String id) async {
+    final confirm = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+              title: const Text("Xaqiijin"),
+              content: const Text("Ma hubtaa inaad tirtirto dayntan?"),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(c, false),
+                    child: const Text("Maya")),
+                TextButton(
+                    onPressed: () => Navigator.pop(c, true),
+                    child:
+                        const Text("Haa", style: TextStyle(color: Colors.red))),
+              ],
+            ));
+
+    if (confirm == true) {
+      await _apiService.deleteDebt(id);
+      _handleRefresh();
+    }
+  }
 }
 
-// --- Helper Widgets (_FilterBar, _SectionHeader, etc.) ---
+// ===========================================================================
+// HELPER WIDGETS
+// ===========================================================================
+
+class _SectionHeader extends StatelessWidget {
+  final String title;
+  const _SectionHeader({required this.title});
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      title,
+      style: GoogleFonts.poppins(
+          fontSize: 20,
+          fontWeight: FontWeight.w600,
+          color: Theme.of(context).textTheme.bodyLarge?.color),
+    );
+  }
+}
+
 class _FilterBar extends StatelessWidget {
   final String selectedFilter;
   final ValueChanged<String> onSelect;
   const _FilterBar({required this.selectedFilter, required this.onSelect});
-
   @override
   Widget build(BuildContext context) {
     final filters = [
+      "Dhamaan",
       "Maanta",
       "Shalay",
       "Toddobaadkan",
       "Bishan",
-      "Sanadkan",
       "Custom"
     ];
     return SizedBox(
-      height: 50,
+      height: 45,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
         itemCount: filters.length,
@@ -730,35 +1373,16 @@ class _FilterBar extends StatelessWidget {
             selected: isSelected,
             onSelected: (selected) => onSelect(filter),
             labelStyle: GoogleFonts.poppins(
-              color: isSelected
-                  ? Colors.white
-                  : Theme.of(context).textTheme.bodyLarge?.color,
-              fontWeight: FontWeight.w600,
-            ),
-            selectedColor: Theme.of(context).primaryColor,
+                color: isSelected
+                    ? Colors.white
+                    : Theme.of(context).textTheme.bodyLarge?.color,
+                fontWeight: FontWeight.w600),
+            selectedColor: const Color(0xFF0b65dd),
             backgroundColor: Theme.of(context).cardColor,
-            shape:
-                RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-            side: BorderSide.none,
+            shape: const StadiumBorder(
+                side: BorderSide(color: Colors.transparent)),
           );
         },
-      ),
-    );
-  }
-}
-
-class _SectionHeader extends StatelessWidget {
-  final String title;
-  const _SectionHeader({required this.title});
-
-  @override
-  Widget build(BuildContext context) {
-    return Text(
-      title,
-      style: GoogleFonts.poppins(
-        fontSize: 20,
-        fontWeight: FontWeight.w600,
-        color: Theme.of(context).textTheme.bodyLarge?.color,
       ),
     );
   }
@@ -766,8 +1390,8 @@ class _SectionHeader extends StatelessWidget {
 
 class _DebtMetricCard extends StatelessWidget {
   final DebtMetric metric;
-  const _DebtMetricCard({required this.metric});
-
+  final bool isSelected;
+  const _DebtMetricCard({required this.metric, this.isSelected = false});
   @override
   Widget build(BuildContext context) {
     return Container(
@@ -775,388 +1399,175 @@ class _DebtMetricCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: metric.color.withOpacity(0.15),
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: metric.color.withOpacity(0.3), width: 1),
-        boxShadow: [
-          BoxShadow(
-            color: metric.color.withOpacity(0.1),
-            blurRadius: 8,
-            offset: const Offset(0, 4),
-          ),
-        ],
+        border: Border.all(
+            color: isSelected ? metric.color : metric.color.withOpacity(0.3),
+            width: isSelected ? 2 : 1),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.start,
         children: [
           CircleAvatar(
-            backgroundColor: metric.color,
-            radius: 20,
-            child: Icon(metric.icon, color: Colors.white, size: 20),
-          ),
+              backgroundColor: metric.color,
+              radius: 20,
+              child: Icon(metric.icon, color: Colors.white, size: 20)),
           const SizedBox(height: 12),
-          Text(
-            metric.title,
-            style: GoogleFonts.poppins(
-              color: metric.color.darken(0.2),
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-            ),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
+          Text(metric.title,
+              style: GoogleFonts.poppins(
+                  color: metric.color.withOpacity(0.8),
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500),
+              maxLines: 2),
           const Spacer(),
-          Text(
-            metric.value,
-            style: GoogleFonts.poppins(
-              fontSize: 18,
-              fontWeight: FontWeight.bold,
-              color: Theme.of(context).textTheme.bodyLarge?.color,
-            ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
+          Text(metric.value,
+              style: GoogleFonts.poppins(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: Theme.of(context).textTheme.bodyLarge?.color),
+              maxLines: 1),
         ],
       ),
     );
   }
 }
 
-class _ActionButton extends StatelessWidget {
-  final String title;
-  final IconData icon;
-  final VoidCallback onTap;
-
-  const _ActionButton({
-    required this.title,
-    required this.icon,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(20),
-      splashFactory: InkRipple.splashFactory,
-      child: Container(
-        height: 80,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-        decoration: BoxDecoration(
-          color: Theme.of(context).cardColor,
-          borderRadius: BorderRadius.circular(20),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.grey.withOpacity(0.1),
-              blurRadius: 6,
-              offset: const Offset(0, 3),
-            ),
-          ],
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, color: Theme.of(context).primaryColor, size: 28),
-            const SizedBox(height: 4),
-            Text(
-              title,
-              textAlign: TextAlign.center,
-              style: GoogleFonts.poppins(
-                fontWeight: FontWeight.w500,
-                fontSize: 11,
-                color: Theme.of(context).textTheme.bodyLarge?.color,
-              ),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-// --- REFACTORED Debt Card with Long-Press Overlay ---
-class _DebtCard extends StatefulWidget {
+class _ModernDebtCard extends StatelessWidget {
   final DebtRecord debt;
-  final bool isUsdSelected;
-  final Function(double) formatNumber;
-  final Function(String id, double? newAmount, bool? isPaid) onUpdateDebt;
-  final Function(String id) onDeleteDebt;
+  final String currencySymbol;
+  final VoidCallback onPay, onMessage, onCall, onDelete, onViewProfile;
 
-  const _DebtCard({
+  const _ModernDebtCard({
     required this.debt,
-    required this.isUsdSelected,
-    required this.formatNumber,
-    required this.onUpdateDebt,
-    required this.onDeleteDebt,
+    required this.currencySymbol,
+    required this.onPay,
+    required this.onMessage,
+    required this.onCall,
+    required this.onDelete,
+    required this.onViewProfile,
   });
 
   @override
-  State<_DebtCard> createState() => _DebtCardState();
-}
-
-class _DebtCardState extends State<_DebtCard> {
-  bool _isOverlayVisible = false;
-  final TextEditingController _amountPaidController = TextEditingController();
-
-  @override
-  void dispose() {
-    _amountPaidController.dispose();
-    super.dispose();
-  }
-
-  void _showPaymentDialog() {
-    _amountPaidController.text = ''; // Clear previous entries
-    showDialog(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: Text("Bixi Dayn", style: GoogleFonts.poppins()),
-          content: TextField(
-            controller: _amountPaidController,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: InputDecoration(
-                labelText: 'Inta la bixiyay',
-                hintText: 'Geli lacagta la bixiyay',
-                border:
-                    OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                prefixText: widget.isUsdSelected ? '\$ ' : 'SLSH '),
-            inputFormatters: [
-              FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d*$'))
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child:
-                  Text('Cancel', style: GoogleFonts.poppins(color: Colors.red)),
-            ),
-            ElevatedButton(
-              onPressed: () {
-                Navigator.of(context).pop(); // Close dialog first
-                _handlePayment();
-              },
-              child:
-                  Text('Save', style: GoogleFonts.poppins(color: Colors.white)),
-              style: ElevatedButton.styleFrom(
-                  backgroundColor: Theme.of(context).primaryColor),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  Future<void> _handlePayment() async {
-    final enteredAmount = double.tryParse(_amountPaidController.text);
-
-    if (enteredAmount == null || enteredAmount <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content:
-              Text('Fadlan geli lacag sax ah.', style: GoogleFonts.poppins())));
-      return;
-    }
-
-    if (enteredAmount > widget.debt.amountDue) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('Lacagta la bixinayo kama badnaan karto deynta maqan.',
-              style: GoogleFonts.poppins())));
-      return;
-    }
-
-    final remainingDebt = widget.debt.amountDue - enteredAmount;
-    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
-
-    await widget.onUpdateDebt(
-        widget.debt.id, remainingDebt, remainingDebt <= 0.01);
-
-    await FirebaseFirestore.instance.collection('incomes').add({
-      'amount': enteredAmount,
-      'description': 'Debt payment from ${widget.debt.clientName}',
-      'category': 'Debt Payment',
-      'createdAt': Timestamp.now(),
-      'storeId': authProvider.storeId,
-      'currency': widget.debt.currency,
-      'relatedDebtId': widget.debt.id,
-    });
-
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('Lacagta si guul leh ayaa loo diiwaangeliyay.',
-              style: GoogleFonts.poppins())));
-    }
-  }
-
-  Future<void> _sendWhatsAppMessage() async {
-    final message =
-        "Asc, macmiil waxa lugugu leeyahay dayn ${widget.isUsdSelected ? '\$' : 'SLSH '}${widget.formatNumber(widget.debt.amountDue)} dhan, fadlan sida ugu dhakhsaha badan usoo bixi.\nHAN TI KAAB\nwaad mahadsantay.";
-    final whatsappUrl =
-        "whatsapp://send?phone=${widget.debt.clientWhatsapp ?? widget.debt.clientPhone}&text=${Uri.encodeComponent(message)}";
-    final Uri launchUri = Uri.parse(whatsappUrl);
-
-    if (await canLaunchUrl(launchUri)) {
-      await launchUrl(launchUri);
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text(
-              'Could not launch WhatsApp. Make sure WhatsApp is installed.')));
-    }
-  }
-
-  Future<void> _makeCall() async {
-    final Uri launchUri = Uri(scheme: 'tel', path: widget.debt.clientPhone);
-    if (await canLaunchUrl(launchUri)) {
-      await launchUrl(launchUri);
-    }
-  }
-
-  Future<void> _handleDelete() async {
-    final confirm = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-                title: Text('Xaqiijin', style: GoogleFonts.poppins()),
-                content: Text('Ma hubtaa inaad tirtirto dayntan?',
-                    style: GoogleFonts.poppins()),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.of(ctx).pop(false),
-                      child: Text('Maya',
-                          style: GoogleFonts.poppins(color: Colors.red))),
-                  ElevatedButton(
-                      onPressed: () => Navigator.of(ctx).pop(true),
-                      child: Text('Haa', style: GoogleFonts.poppins()))
-                ]));
-    if (confirm == true) {
-      await widget.onDeleteDebt(widget.debt.id);
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final debt = widget.debt;
-    final isFullyPaid = debt.isPaid || debt.amountDue <= 0.01;
+    bool isPaid = debt.isPaid || debt.amountDue <= 0.01;
+    final paidAmt = debt.amountPaid;
+    bool isPartial = !isPaid && (paidAmt > 0);
+
+    Color statusColor =
+        isPaid ? Colors.green : (isPartial ? Colors.blue : Colors.orange);
+    String statusText =
+        isPaid ? "La Bixiyay" : (isPartial ? "Badh" : "Aan Bixin");
 
     return GestureDetector(
-      onLongPress: () {
-        if (!isFullyPaid) {
-          // Only show overlay for unpaid debts
-          setState(() {
-            _isOverlayVisible = true;
-          });
-        }
-      },
-      child: Card(
-        margin: const EdgeInsets.symmetric(vertical: 8.0),
-        elevation: 4,
-        clipBehavior: Clip.antiAlias,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        child: Stack(
+      onTap: onViewProfile,
+      child: Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+            color: Theme.of(context).cardColor,
+            borderRadius: BorderRadius.circular(16),
+            boxShadow: [
+              BoxShadow(
+                  color: Colors.black.withOpacity(0.05),
+                  blurRadius: 10,
+                  offset: const Offset(0, 4))
+            ]),
+        child: Column(
           children: [
-            // Main Content
-            Padding(
-              padding: const EdgeInsets.all(16.0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Expanded(
-                        child: Text(debt.clientName,
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 22,
+                      backgroundColor: Colors.grey[100],
+                      child: const Icon(Ionicons.person,
+                          color: Colors.grey, size: 20),
+                    ),
+                    const SizedBox(width: 12),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(debt.clientName,
                             style: GoogleFonts.poppins(
                                 fontWeight: FontWeight.bold,
-                                fontSize: 18,
+                                fontSize: 16,
                                 color: Theme.of(context)
                                     .textTheme
                                     .bodyLarge
                                     ?.color)),
-                      ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 4),
-                        decoration: BoxDecoration(
-                            color: isFullyPaid
-                                ? Colors.green.withOpacity(0.15)
-                                : Colors.orange.withOpacity(0.15),
-                            borderRadius: BorderRadius.circular(8)),
-                        child: Text(isFullyPaid ? 'La Bixiyay' : 'Aan La Bixin',
+                        Text(debt.clientPhone,
                             style: GoogleFonts.poppins(
-                                color:
-                                    isFullyPaid ? Colors.green : Colors.orange,
-                                fontWeight: FontWeight.w600,
-                                fontSize: 12)),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text("Taleefoon: ${debt.clientPhone}",
-                      style: GoogleFonts.poppins(color: Colors.grey[700])),
-                  if (debt.clientWhatsapp != null &&
-                      debt.clientWhatsapp!.isNotEmpty)
-                    Text("WhatsApp: ${debt.clientWhatsapp}",
-                        style: GoogleFonts.poppins(color: Colors.grey[700])),
-                  const SizedBox(height: 8),
-                  Text("Sababta: ${debt.reason}",
+                                color: Colors.grey, fontSize: 12)),
+                      ],
+                    ),
+                  ],
+                ),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                      color: statusColor.withOpacity(0.1),
+                      borderRadius: BorderRadius.circular(8)),
+                  child: Text(statusText,
                       style: GoogleFonts.poppins(
-                          fontStyle: FontStyle.italic,
-                          color: Colors.grey[600])),
-                  const SizedBox(height: 12),
+                          color: statusColor,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 10)),
+                )
+              ],
+            ),
+            const Padding(
+                padding: EdgeInsets.symmetric(vertical: 12.0),
+                child: Divider(height: 1)),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text("Haraaga",
+                      style: GoogleFonts.poppins(
+                          color: Colors.grey, fontSize: 10)),
                   Text(
-                      "Cadadka Deynta: ${widget.isUsdSelected ? '\$' : 'SLSH '}${widget.formatNumber(debt.amountDue)}",
+                      "$currencySymbol${NumberFormat("#,##0.##").format(debt.amountDue)}",
                       style: GoogleFonts.poppins(
                           fontWeight: FontWeight.bold,
                           fontSize: 18,
-                          color: isFullyPaid ? Colors.green : Colors.red)),
-                ],
-              ),
-            ),
-            // Long-press Actions Overlay
-            if (_isOverlayVisible)
-              Positioned.fill(
-                child: GestureDetector(
-                  onTap: () => setState(() => _isOverlayVisible = false),
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: Colors.black.withOpacity(0.75),
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        _OverlayButton(
-                            icon: Ionicons.card_outline,
-                            label: "Bixi Dayn",
-                            onTap: () {
-                              setState(() => _isOverlayVisible = false);
-                              _showPaymentDialog();
-                            }),
-                        _OverlayButton(
-                            icon: Ionicons.call_outline,
-                            label: "Wac Macmiilka",
-                            onTap: () {
-                              setState(() => _isOverlayVisible = false);
-                              _makeCall();
-                            }),
-                        _OverlayButton(
-                            icon: Ionicons.logo_whatsapp,
-                            label: "Fariin WhatsApp",
-                            onTap: () {
-                              setState(() => _isOverlayVisible = false);
-                              _sendWhatsAppMessage();
-                            }),
-                        _OverlayButton(
-                            icon: Ionicons.trash_outline,
-                            label: "Tirtir Dayn",
-                            color: Colors.red.shade400,
-                            onTap: () {
-                              setState(() => _isOverlayVisible = false);
-                              _handleDelete();
-                            }),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+                          color: Theme.of(context).textTheme.bodyLarge?.color)),
+                ]),
+                Row(
+                  children: [
+                    _CircleIconBtn(
+                        icon: Ionicons.call_outline,
+                        color: Colors.blue,
+                        onTap: onCall),
+                    const SizedBox(width: 8),
+                    _CircleIconBtn(
+                        icon: Ionicons.logo_whatsapp,
+                        color: Colors.green,
+                        onTap: onMessage),
+                    const SizedBox(width: 8),
+                    _CircleIconBtn(
+                        icon: Ionicons.trash_outline,
+                        color: Colors.red,
+                        onTap: onDelete),
+                    const SizedBox(width: 8),
+                    if (!isPaid)
+                      ElevatedButton(
+                        onPressed: onPay,
+                        style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF0b65dd),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12)),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 16, vertical: 10)),
+                        child: Text("Bixi Hadda",
+                            style: GoogleFonts.poppins(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold)),
+                      ),
+                  ],
+                )
+              ],
+            )
           ],
         ),
       ),
@@ -1164,745 +1575,206 @@ class _DebtCardState extends State<_DebtCard> {
   }
 }
 
-// A helper widget for the overlay buttons for better styling
-class _OverlayButton extends StatelessWidget {
+class _CircleIconBtn extends StatelessWidget {
   final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-  final Color? color;
-
-  const _OverlayButton({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-    this.color,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return TextButton.icon(
-      onPressed: onTap,
-      icon: Icon(icon, color: color ?? Colors.white, size: 22),
-      label: Text(
-        label,
-        style: GoogleFonts.poppins(color: color ?? Colors.white, fontSize: 16),
-      ),
-      style: TextButton.styleFrom(
-        foregroundColor: color ?? Colors.white,
-        padding: const EdgeInsets.symmetric(vertical: 12),
-      ),
-    );
-  }
-}
-
-class _DebtAnalyticsCharts extends StatefulWidget {
-  final bool isDarkMode;
-  final DateTime startDate;
-  final DateTime endDate;
-  final bool isUsdSelected;
-  final Future<Map<DateTime, double>> monthlyDebtTrendFuture;
-  final Future<List<TopCreditor>> topCreditorsFuture;
-  final Function(double) formatNumber;
-  final Future<double> totalUnpaidDebtsFuture;
-  final Future<double> totalPaidDebtsFuture;
-  final DebtService debtService;
-
-  const _DebtAnalyticsCharts({
-    required this.isDarkMode,
-    required this.startDate,
-    required this.endDate,
-    required this.isUsdSelected,
-    required this.monthlyDebtTrendFuture,
-    required this.topCreditorsFuture,
-    required this.formatNumber,
-    required this.totalUnpaidDebtsFuture,
-    required this.totalPaidDebtsFuture,
-    required this.debtService,
-  });
-
-  @override
-  State<_DebtAnalyticsCharts> createState() => _DebtAnalyticsChartsState();
-}
-
-class _DebtAnalyticsChartsState extends State<_DebtAnalyticsCharts> {
-  LineChartBarData _makeLineData(Color color, Map<DateTime, double> data,
-      DateTime startDate, DateTime endDate) {
-    List<FlSpot> spots = [];
-    List<DateTime> sortedDates = data.keys.toList()..sort();
-
-    for (var date in sortedDates) {
-      if (date.isAfter(startDate.subtract(const Duration(days: 1))) &&
-          date.isBefore(endDate.add(const Duration(days: 1)))) {
-        double value = data[date] ?? 0.0;
-        spots.add(FlSpot(date.millisecondsSinceEpoch.toDouble(), value));
-      }
-    }
-
-    if (spots.isEmpty) {
-      spots.add(FlSpot(startDate.millisecondsSinceEpoch.toDouble(), 0));
-      spots.add(FlSpot(endDate.millisecondsSinceEpoch.toDouble(), 0));
-    }
-
-    return LineChartBarData(
-      spots: spots,
-      isCurved: true,
-      color: color,
-      barWidth: 4,
-      isStrokeCapRound: true,
-      dotData: FlDotData(show: false),
-      belowBarData: BarAreaData(show: true, color: color.withOpacity(0.1)),
-    );
-  }
-
-  Widget _bottomTitles(double value, TitleMeta meta) {
-    final date = DateTime.fromMillisecondsSinceEpoch(value.toInt());
-    String titleText = DateFormat('MMM').format(date);
-    return SideTitleWidget(
-      axisSide: meta.axisSide,
-      space: 10,
-      child: Text(
-        titleText,
-        style: GoogleFonts.poppins(color: Colors.grey, fontSize: 10),
-      ),
-    );
-  }
-
-  List<PieChartSectionData> _pieSections(
-      double unpaid, double paid, bool isDarkMode) {
-    double total = unpaid + paid;
-    if (total == 0) {
-      return [
-        PieChartSectionData(
-          color: Colors.grey.withOpacity(0.3),
-          value: 100,
-          title: 'No Data',
-          radius: 50,
-          titleStyle: GoogleFonts.poppins(
-              fontWeight: FontWeight.bold,
-              color: isDarkMode ? Colors.white70 : Colors.black54),
-        ),
-      ];
-    }
-
-    return [
-      PieChartSectionData(
-        color: Colors.orange.shade600,
-        value: unpaid,
-        title: '${(unpaid / total * 100).toStringAsFixed(0)}%',
-        radius: 50,
-        titleStyle: GoogleFonts.poppins(
-            fontWeight: FontWeight.bold, color: Colors.white),
-      ),
-      PieChartSectionData(
-        color: Colors.green.shade600,
-        value: paid,
-        title: '${(paid / total * 100).toStringAsFixed(0)}%',
-        radius: 50,
-        titleStyle: GoogleFonts.poppins(
-            fontWeight: FontWeight.bold, color: Colors.white),
-      ),
-    ];
-  }
-
-  List<BarChartGroupData> _barGroups(
-      List<TopCreditor> creditors, bool isDarkMode) {
-    if (creditors.isEmpty) return [];
-
-    List<Color> colors = [
-      Colors.blue.shade400,
-      Colors.purple.shade400,
-      Colors.orange.shade400,
-      Colors.teal.shade400,
-      Colors.red.shade400,
-    ];
-    int colorIndex = 0;
-
-    double maxY = creditors
-            .map((e) => e.totalDebt)
-            .fold(0.0, (prev, curr) => prev > curr ? prev : curr) *
-        1.2;
-
-    return creditors.asMap().entries.map((entry) {
-      final index = entry.key;
-      final creditor = entry.value;
-      final color = colors[colorIndex % colors.length];
-      colorIndex++;
-      return BarChartGroupData(
-        x: index,
-        barRods: [
-          BarChartRodData(
-            toY: creditor.totalDebt,
-            color: color,
-            width: 16,
-            borderRadius: BorderRadius.circular(5),
-            backDrawRodData: BackgroundBarChartRodData(
-              show: true,
-              toY: maxY,
-              color: isDarkMode ? Colors.grey.shade800 : Colors.grey.shade200,
-            ),
-          ),
-        ],
-      );
-    }).toList();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      children: [
-        // Pie Chart
-        Card(
-          margin: const EdgeInsets.symmetric(vertical: 8.0, horizontal: 0),
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          elevation: 4,
-          child: Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text("Deyn La Bixiyay vs Aan La Bixin",
-                    style: GoogleFonts.poppins(
-                        fontSize: 18, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 16),
-                SizedBox(
-                  height: 200,
-                  child: FutureBuilder<List<double>>(
-                    future: Future.wait([
-                      widget.totalUnpaidDebtsFuture,
-                      widget.totalPaidDebtsFuture
-                    ]),
-                    builder: (context, snapshot) {
-                      if (snapshot.connectionState == ConnectionState.waiting) {
-                        return const Center(child: CircularProgressIndicator());
-                      } else if (snapshot.hasError) {
-                        return Center(
-                            child: Text('Error: ${snapshot.error}',
-                                style: GoogleFonts.poppins(color: Colors.red)));
-                      } else if (!snapshot.hasData ||
-                          (snapshot.data![0] == 0 && snapshot.data![1] == 0)) {
-                        return Center(
-                          child: Text("Xogta deynta lama helin wali.",
-                              style: GoogleFonts.poppins(
-                                  fontSize: 16, color: Colors.grey),
-                              textAlign: TextAlign.center),
-                        );
-                      }
-                      final totalUnpaid = snapshot.data![0];
-                      final totalPaid = snapshot.data![1];
-
-                      return Row(
-                        children: [
-                          Expanded(
-                            child: PieChart(
-                              PieChartData(
-                                sections: _pieSections(
-                                    totalUnpaid, totalPaid, widget.isDarkMode),
-                                centerSpaceRadius: 40,
-                                sectionsSpace: 2,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 20),
-                          Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              _Indicator(
-                                  color: Colors.orange.shade600,
-                                  text:
-                                      'Aan La Bixin \n(${widget.isUsdSelected ? '\$' : 'SLSH '}${widget.formatNumber(totalUnpaid)})'),
-                              const SizedBox(height: 8),
-                              _Indicator(
-                                  color: Colors.green.shade600,
-                                  text:
-                                      'La Bixiyay \n(${widget.isUsdSelected ? '\$' : 'SLSH '}${widget.formatNumber(totalPaid)})'),
-                            ],
-                          ),
-                        ],
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 24),
-        // Line Chart
-        Card(
-          margin: const EdgeInsets.symmetric(vertical: 8.0, horizontal: 0),
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          elevation: 4,
-          child: Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text("Isbedelka Deymaha Bil Kasta",
-                    style: GoogleFonts.poppins(
-                        fontSize: 18, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 16),
-                SizedBox(
-                  height: 200,
-                  child: FutureBuilder<Map<DateTime, double>>(
-                    future: widget.monthlyDebtTrendFuture,
-                    builder: (context, snapshot) {
-                      if (snapshot.connectionState == ConnectionState.waiting) {
-                        return const Center(child: CircularProgressIndicator());
-                      } else if (snapshot.hasError) {
-                        return Center(
-                            child: Text('Error: ${snapshot.error}',
-                                style: GoogleFonts.poppins(color: Colors.red)));
-                      } else if (!snapshot.hasData || snapshot.data!.isEmpty) {
-                        return Center(
-                          child: Text("Xogta isbedelka deynta lama helin wali.",
-                              style: GoogleFonts.poppins(
-                                  fontSize: 16, color: Colors.grey),
-                              textAlign: TextAlign.center),
-                        );
-                      }
-                      final debtTrendData = snapshot.data!;
-                      final maxY = debtTrendData.values.fold(
-                              0.0, (prev, curr) => prev > curr ? prev : curr) *
-                          1.2;
-
-                      return LineChart(
-                        LineChartData(
-                          gridData: FlGridData(show: false),
-                          titlesData: FlTitlesData(
-                            show: true,
-                            bottomTitles: AxisTitles(
-                                sideTitles: SideTitles(
-                                    showTitles: true,
-                                    getTitlesWidget: _bottomTitles,
-                                    reservedSize: 30)),
-                            leftTitles: AxisTitles(
-                              sideTitles: SideTitles(
-                                showTitles: true,
-                                getTitlesWidget: (value, meta) {
-                                  if (value == meta.max) return Container();
-                                  return Text(widget.formatNumber(value),
-                                      style: GoogleFonts.poppins(fontSize: 10));
-                                },
-                                reservedSize: 50,
-                              ),
-                            ),
-                            topTitles: AxisTitles(
-                                sideTitles: SideTitles(showTitles: false)),
-                            rightTitles: AxisTitles(
-                                sideTitles: SideTitles(showTitles: false)),
-                          ),
-                          borderData: FlBorderData(show: false),
-                          lineBarsData: [
-                            _makeLineData(Colors.purple.shade400, debtTrendData,
-                                widget.startDate, widget.endDate)
-                          ],
-                          minX: widget.startDate.millisecondsSinceEpoch
-                              .toDouble(),
-                          maxX:
-                              widget.endDate.millisecondsSinceEpoch.toDouble(),
-                          minY: 0,
-                          maxY: maxY,
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 24),
-        // Bar Chart (Top Creditors)
-        Card(
-          margin: const EdgeInsets.symmetric(vertical: 8.0, horizontal: 0),
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          elevation: 4,
-          child: Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text("Macamiisha Deymaha Ugu Badan",
-                    style: GoogleFonts.poppins(
-                        fontSize: 18, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 16),
-                SizedBox(
-                  height: 200,
-                  child: FutureBuilder<List<TopCreditor>>(
-                    future: widget.topCreditorsFuture,
-                    builder: (context, snapshot) {
-                      if (snapshot.connectionState == ConnectionState.waiting) {
-                        return const Center(child: CircularProgressIndicator());
-                      } else if (snapshot.hasError) {
-                        return Center(
-                            child: Text('Error: ${snapshot.error}',
-                                style: GoogleFonts.poppins(color: Colors.red)));
-                      } else if (!snapshot.hasData || snapshot.data!.isEmpty) {
-                        return Center(
-                          child: Text("Ma jiraan macamiil deyn badan leh.",
-                              style: GoogleFonts.poppins(
-                                  fontSize: 16, color: Colors.grey),
-                              textAlign: TextAlign.center),
-                        );
-                      }
-                      final topCreditors = snapshot.data!;
-                      final maxY = topCreditors.map((e) => e.totalDebt).fold(
-                              0.0, (prev, curr) => prev > curr ? prev : curr) *
-                          1.2;
-
-                      return BarChart(
-                        BarChartData(
-                          barTouchData: BarTouchData(
-                            touchCallback:
-                                (FlTouchEvent event, barTouchResponse) {
-                              if (event is FlTapUpEvent &&
-                                  barTouchResponse != null &&
-                                  barTouchResponse.spot != null) {
-                                final index =
-                                    barTouchResponse.spot!.touchedBarGroupIndex;
-                                final creditor = topCreditors[index];
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) => DebtorDetailsScreen(
-                                      clientName: creditor.name,
-                                      currency:
-                                          widget.isUsdSelected ? 'USD' : 'SLSH',
-                                      debtService: widget.debtService,
-                                      formatNumber: widget.formatNumber,
-                                    ),
-                                  ),
-                                );
-                              }
-                            },
-                          ),
-                          barGroups:
-                              _barGroups(topCreditors, widget.isDarkMode),
-                          titlesData: FlTitlesData(
-                            show: true,
-                            bottomTitles: AxisTitles(
-                              sideTitles: SideTitles(
-                                showTitles: true,
-                                getTitlesWidget: (value, meta) {
-                                  final index = value.toInt();
-                                  if (index >= topCreditors.length) {
-                                    return Container();
-                                  }
-                                  final creditorName = topCreditors[index].name;
-                                  return SideTitleWidget(
-                                    axisSide: meta.axisSide,
-                                    space: 10,
-                                    child: Text(creditorName.split(' ').first,
-                                        style:
-                                            GoogleFonts.poppins(fontSize: 10)),
-                                  );
-                                },
-                                reservedSize: 40,
-                              ),
-                            ),
-                            leftTitles: AxisTitles(
-                              sideTitles: SideTitles(
-                                showTitles: true,
-                                getTitlesWidget: (value, meta) {
-                                  if (value == meta.max) return Container();
-                                  return Text(widget.formatNumber(value),
-                                      style: GoogleFonts.poppins(fontSize: 10));
-                                },
-                                reservedSize: 50,
-                              ),
-                            ),
-                            topTitles: AxisTitles(
-                                sideTitles: SideTitles(showTitles: false)),
-                            rightTitles: AxisTitles(
-                                sideTitles: SideTitles(showTitles: false)),
-                          ),
-                          borderData: FlBorderData(show: false),
-                          gridData: FlGridData(show: false),
-                          maxY: maxY,
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _Indicator extends StatelessWidget {
   final Color color;
-  final String text;
-  const _Indicator({required this.color, required this.text});
-
+  final VoidCallback onTap;
+  const _CircleIconBtn(
+      {required this.icon, required this.color, required this.onTap});
   @override
   Widget build(BuildContext context) {
-    return Row(
-      children: <Widget>[
-        Container(width: 16, height: 16, color: color),
-        const SizedBox(width: 8),
-        Text(text,
-            style: GoogleFonts.poppins(
-                fontSize: 12,
-                color: Theme.of(context).textTheme.bodyLarge?.color)),
-      ],
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+            color: color.withOpacity(0.1),
+            borderRadius: BorderRadius.circular(12)),
+        child: Icon(icon, color: color, size: 18),
+      ),
     );
   }
 }
 
-class _SmartAlertsSection extends StatefulWidget {
-  final DebtService debtService;
-  final bool isUsdSelected;
-  const _SmartAlertsSection(
-      {required this.debtService, required this.isUsdSelected});
-
+class BulkDeleteScreen extends StatefulWidget {
+  final ApiService apiService;
+  final String currency;
+  final VoidCallback onDeleted;
+  const BulkDeleteScreen(
+      {super.key,
+      required this.apiService,
+      required this.currency,
+      required this.onDeleted});
   @override
-  State<_SmartAlertsSection> createState() => __SmartAlertsSectionState();
+  State<BulkDeleteScreen> createState() => _BulkDeleteScreenState();
 }
 
-class __SmartAlertsSectionState extends State<_SmartAlertsSection> {
-  late Future<List<SmartAlert>> _alertsFuture;
+class _BulkDeleteScreenState extends State<BulkDeleteScreen> {
+  List<DebtRecord> _debts = [];
+  final Set<String> _selectedIds = {};
+  bool _isLoading = true;
+  bool _isDeleting = false;
 
   @override
   void initState() {
     super.initState();
-    _alertsFuture = _generateAlerts();
+    _load();
   }
 
-  @override
-  void didUpdateWidget(covariant _SmartAlertsSection oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.isUsdSelected != widget.isUsdSelected) {
-      setState(() {
-        _alertsFuture = _generateAlerts();
-      });
-    }
-  }
-
-  Future<List<SmartAlert>> _generateAlerts() async {
-    List<SmartAlert> alerts = [];
-    final currency = widget.isUsdSelected ? 'USD' : 'SLSH';
-
-    final unpaidDebts =
-        await widget.debtService.getAllUnpaidDebts(currency: currency);
-
-    if (unpaidDebts.isEmpty) {
-      alerts.add(SmartAlert(
-          message: "Wax digniin ah oo dayn ah ma jiro xilligan.",
-          icon: Ionicons.checkmark_circle_outline,
-          color: Colors.green));
-    } else {
-      alerts.add(SmartAlert(
-          message: "Waxaa jira ${unpaidDebts.length} dayn oo aan la bixin.",
-          icon: Ionicons.alert_circle_outline,
-          color: Colors.orange));
-    }
-
-    return alerts;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<List<SmartAlert>>(
-      future: _alertsFuture,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Center(child: CircularProgressIndicator());
-        }
-        if (!snapshot.hasData || snapshot.data!.isEmpty) {
-          return const SizedBox.shrink();
-        }
-        return Column(
-          children: snapshot.data!
-              .map((alert) => Card(
-                    elevation: 2,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      side: BorderSide(color: alert.color, width: 1.5),
-                    ),
-                    margin: const EdgeInsets.only(bottom: 12),
-                    child: ListTile(
-                      leading: Icon(alert.icon, color: alert.color, size: 28),
-                      title: Text(alert.message,
-                          style: GoogleFonts.poppins(fontSize: 14)),
-                    ),
-                  ))
-              .toList(),
-        );
-      },
-    );
-  }
-}
-
-// --- NEW: Details Screen for Debt Status (Paid/Unpaid) ---
-class DebtStatusDetailsScreen extends StatelessWidget {
-  final String status; // 'paid' or 'unpaid'
-  final String currency;
-  final DebtService debtService;
-  final DateTime startDate;
-  final DateTime endDate;
-  final Function(double) formatNumber;
-
-  const DebtStatusDetailsScreen({
-    super.key,
-    required this.status,
-    required this.currency,
-    required this.debtService,
-    required this.startDate,
-    required this.endDate,
-    required this.formatNumber,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final title = status == 'paid' ? 'Deymaha La Bixiyay' : 'Deymaha Maqan';
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(title, style: GoogleFonts.poppins()),
-        backgroundColor: Theme.of(context).primaryColor,
-      ),
-      body: FutureBuilder<Map<String, dynamic>>(
-        future: debtService.getDebtRecords(
-          currency: currency,
-          statusFilter: status,
-          startDate: startDate,
-          endDate: endDate,
-          limit: 100, // Fetch a larger number for detail screen
-        ),
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          if (snapshot.hasError) {
-            return Center(child: Text('Error: ${snapshot.error}'));
-          }
-          if (!snapshot.hasData || snapshot.data!['records'].isEmpty) {
-            return Center(
-                child: Text('No records found.', style: GoogleFonts.poppins()));
-          }
-
-          final List<DebtRecord> records = snapshot.data!['records'];
-          return ListView.builder(
-            padding: const EdgeInsets.all(8),
-            itemCount: records.length,
-            itemBuilder: (context, index) {
-              final debt = records[index];
-              final isFullyPaid = debt.isPaid || debt.amountDue <= 0.01;
-              // Using a simple ListTile for the detailed view
-              return Card(
-                margin: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
-                child: ListTile(
-                  title: Text(debt.clientName, style: GoogleFonts.poppins()),
-                  subtitle: Text(
-                      'Sababta: ${debt.reason}\nTaariikhda: ${DateFormat.yMMMd().format(debt.createdAt as DateTime)}',
-                      style: GoogleFonts.poppins()),
-                  trailing: Text(
-                    '${currency == 'USD' ? '\$' : 'SLSH '}${formatNumber(debt.amountDue)}',
-                    style: GoogleFonts.poppins(
-                        fontWeight: FontWeight.bold,
-                        color: isFullyPaid ? Colors.green : Colors.red),
-                  ),
-                ),
-              );
-            },
-          );
-        },
-      ),
-    );
-  }
-}
-
-// --- NEW: Details Screen for a specific Debtor ---
-class DebtorDetailsScreen extends StatelessWidget {
-  final String clientName;
-  final String currency;
-  final DebtService debtService;
-  final Function(double) formatNumber;
-
-  const DebtorDetailsScreen({
-    super.key,
-    required this.clientName,
-    required this.currency,
-    required this.debtService,
-    required this.formatNumber,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(clientName, style: GoogleFonts.poppins()),
-        backgroundColor: Theme.of(context).primaryColor,
-      ),
-      body: FutureBuilder<Map<String, dynamic>>(
-        // Using getDebtRecords with a search query to fetch specific client's data
-        future: debtService.getDebtRecords(
-          currency: currency,
-          searchQuery: clientName,
-          statusFilter: 'all',
+  Future<void> _load() async {
+    try {
+      final data = await widget.apiService.getDebtsPageData(
+          currency: widget.currency,
+          startDate: DateTime(2020),
+          endDate: DateTime.now(),
+          page: 1,
           limit: 100,
-        ),
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          if (snapshot.hasError) {
-            return Center(child: Text('Error: ${snapshot.error}'));
-          }
-          if (!snapshot.hasData || snapshot.data!['records'].isEmpty) {
-            return Center(
-                child: Text('Lama helin wax deyn ah macmiilkan.',
-                    style: GoogleFonts.poppins()));
-          }
+          statusFilter: 'all');
+      setState(() {
+        _debts = data.debtRecords;
+        _isLoading = false;
+      });
+    } catch (_) {
+      setState(() => _isLoading = false);
+    }
+  }
 
-          final List<DebtRecord> records = snapshot.data!['records'];
-          return ListView.builder(
-            padding: const EdgeInsets.all(8),
-            itemCount: records.length,
-            itemBuilder: (context, index) {
-              final debt = records[index];
-              final isFullyPaid = debt.isPaid || debt.amountDue <= 0.01;
-              return Card(
-                margin: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
-                child: ListTile(
-                  title: Text(
-                      'Taariikhda: ${DateFormat.yMMMd().format(debt.createdAt as DateTime)}',
-                      style: GoogleFonts.poppins()),
-                  subtitle: Text('Sababta: ${debt.reason}',
-                      style: GoogleFonts.poppins()),
-                  trailing: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Text(
-                        '${currency == 'USD' ? '\$' : 'SLSH '}${formatNumber(debt.amountDue)}',
-                        style: GoogleFonts.poppins(
-                          fontWeight: FontWeight.bold,
-                          color: isFullyPaid ? Colors.green : Colors.red,
-                        ),
-                      ),
-                      Text(
-                        isFullyPaid ? 'La Bixiyay' : 'Aan La Bixin',
-                        style: GoogleFonts.poppins(
-                          fontSize: 12,
-                          color: isFullyPaid ? Colors.green : Colors.orange,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              );
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("Masax Daymaha"), actions: [
+        TextButton(
+            onPressed: () => setState(() => _selectedIds.length == _debts.length
+                ? _selectedIds.clear()
+                : _selectedIds.addAll(_debts.map((d) => d.id))),
+            child: Text(_selectedIds.length == _debts.length ? "None" : "All"))
+      ]),
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : Column(
+              children: [
+                Expanded(
+                    child: ListView.builder(
+                        itemCount: _debts.length,
+                        itemBuilder: (c, i) {
+                          final d = _debts[i];
+                          return CheckboxListTile(
+                              value: _selectedIds.contains(d.id),
+                              onChanged: (v) => setState(() => v!
+                                  ? _selectedIds.add(d.id)
+                                  : _selectedIds.remove(d.id)),
+                              title: Text(d.clientName),
+                              subtitle: Text(d.amountDue.toString()));
+                        })),
+                Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: SizedBox(
+                        width: double.infinity,
+                        child: ElevatedButton(
+                            onPressed: (_isDeleting || _selectedIds.isEmpty)
+                                ? null
+                                : () async {
+                                    setState(() => _isDeleting = true);
+                                    for (var id in _selectedIds)
+                                      await widget.apiService.deleteDebt(id);
+                                    widget.onDeleted();
+                                    Navigator.pop(context);
+                                  },
+                            style: ElevatedButton.styleFrom(
+                                backgroundColor: Colors.red,
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 15)),
+                            child: _isDeleting
+                                ? const CircularProgressIndicator(
+                                    color: Colors.white)
+                                : Text("MASAX (${_selectedIds.length})",
+                                    style:
+                                        const TextStyle(color: Colors.white)))))
+              ],
+            ),
+    );
+  }
+}
+
+class _ReportFilterDialog extends StatefulWidget {
+  final List<String> currencies;
+  final String initialCurrency;
+  final Function(DateTime, DateTime, String, String) onGenerate;
+  const _ReportFilterDialog(
+      {required this.currencies,
+      required this.initialCurrency,
+      required this.onGenerate});
+  @override
+  State<_ReportFilterDialog> createState() => _ReportFilterDialogState();
+}
+
+class _ReportFilterDialogState extends State<_ReportFilterDialog> {
+  late String _currency;
+  String _status = 'all';
+  DateTime _start = DateTime.now().subtract(const Duration(days: 30));
+  DateTime _end = DateTime.now();
+
+  @override
+  void initState() {
+    super.initState();
+    _currency = widget.initialCurrency;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text("Download Report",
+          style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        DropdownButtonFormField<String>(
+            value: _currency,
+            decoration: const InputDecoration(labelText: "Currency"),
+            items: widget.currencies
+                .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                .toList(),
+            onChanged: (v) => setState(() => _currency = v!)),
+        const SizedBox(height: 12),
+        DropdownButtonFormField<String>(
+            value: _status,
+            decoration: const InputDecoration(labelText: "Status"),
+            items: const [
+              DropdownMenuItem(value: 'all', child: Text("Dhamaan")),
+              DropdownMenuItem(value: 'paid', child: Text("Bixiyay")),
+              DropdownMenuItem(value: 'unpaid', child: Text("Aan Bixin")),
+            ],
+            onChanged: (v) => setState(() => _status = v!)),
+        const SizedBox(height: 12),
+        InkWell(
+            onTap: () async {
+              final p = await showDateRangePicker(
+                  context: context,
+                  firstDate: DateTime(2020),
+                  lastDate: DateTime.now(),
+                  initialDateRange: DateTimeRange(start: _start, end: _end));
+              if (p != null)
+                setState(() {
+                  _start = p.start;
+                  _end = p.end;
+                });
             },
-          );
-        },
-      ),
+            child: InputDecorator(
+                decoration: const InputDecoration(labelText: "Date Range"),
+                child: Text(
+                    "${DateFormat('MM/dd').format(_start)} - ${DateFormat('MM/dd').format(_end)}"))),
+      ]),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text("Cancel")),
+        ElevatedButton(
+            onPressed: () =>
+                widget.onGenerate(_start, _end, _status, _currency),
+            style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF0b65dd)),
+            child:
+                const Text("Download", style: TextStyle(color: Colors.white)))
+      ],
     );
   }
 }

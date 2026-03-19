@@ -1,369 +1,124 @@
 // File: lib/app/screens/reports_screen.dart
+
 import 'dart:async';
 import 'dart:typed_data';
-
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/services/api_service.dart';
+import 'package:hantikaab/app/screens/settings.dart';
+import 'package:hantikaab/app/services/pdf/pdf_templates.dart';
+import 'package:hantikaab/app/screens/models/appmodel.dart'; // Needed for Sale/Customer
 import 'package:intl/intl.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 
-// --- Data Models ---
+// =============================================================================
+// 1. ULTIMATE SAFE PARSER (FIXES 0.00 & UNKNOWN ISSUES)
+// =============================================================================
 
-class StoreSettings {
-  final List<String> currencies;
-
-  StoreSettings({
-    this.currencies = const ['USD', 'SLSH'],
-  });
-
-  factory StoreSettings.fromFirestore(DocumentSnapshot doc) {
-    Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
-    return StoreSettings(
-      currencies: List<String>.from(data['currencies'] ?? ['USD', 'SLSH']),
-    );
+class SafeParser {
+  static String str(dynamic value, [String fallback = 'Unknown']) {
+    if (value == null) return fallback;
+    if (value is String) {
+      return value.trim().isEmpty ? fallback : value;
+    }
+    if (value is Map) {
+      // Prioritize explicit name keys
+      return value['clientName'] ??
+          value['customerName'] ??
+          value['name'] ??
+          value['userName'] ??
+          value['title'] ??
+          fallback;
+    }
+    return value.toString();
   }
-}
 
-class AnalyticsMetric {
-  final String title;
-  final String value;
-  final String change;
-  final IconData icon;
-  final Color color;
-  final bool isGrowth;
-  final String type;
-
-  AnalyticsMetric({
-    required this.title,
-    required this.value,
-    required this.change,
-    required this.icon,
-    required this.color,
-    required this.isGrowth,
-    required this.type,
-  });
-}
-
-class StaffPerformance {
-  final String userName;
-  final int salesCount;
-  final double totalSales;
-  double get averageSale => salesCount > 0 ? totalSales / salesCount : 0.0;
-
-  StaffPerformance({
-    required this.userName,
-    required this.salesCount,
-    required this.totalSales,
-  });
-}
-
-class ProductInsight {
-  final String name;
-  final num value;
-
-  ProductInsight({required this.name, required this.value});
-}
-
-class TransactionDetail {
-  final String description;
-  final double amount;
-  final Timestamp timestamp;
-
-  TransactionDetail(
-      {required this.description,
-      required this.amount,
-      required this.timestamp});
-
-  factory TransactionDetail.fromFirestore(DocumentSnapshot doc) {
-    final data = doc.data() as Map<String, dynamic>;
-    return TransactionDetail(
-      description: data['description'] ?? data['reason'] ?? 'No Description',
-      amount: (data['amount'] as num?)?.toDouble() ??
-          (data['amountDue'] as num?)?.toDouble() ??
-          0.0,
-      timestamp: data['createdAt'] ?? data['timestamp'] ?? Timestamp.now(),
-    );
-  }
-}
-
-// --- Firebase Service ---
-
-class AnalyticsFirebaseService {
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
-  final String storeId;
-  AnalyticsFirebaseService({required this.storeId});
-
-  Stream<StoreSettings> get settingsStream {
-    if (storeId.isEmpty) return Stream.value(StoreSettings());
-    return _firestore
-        .collection('settings')
-        .where('storeId', isEqualTo: storeId)
-        .limit(1)
-        .snapshots()
-        .map((snapshot) {
-      if (snapshot.docs.isNotEmpty) {
-        return StoreSettings.fromFirestore(snapshot.docs.first);
+  static double numVal(dynamic value) {
+    if (value == null) return 0.0;
+    if (value is num) return value.toDouble();
+    if (value is String) {
+      // Remove currency symbols, commas, whitespace
+      String clean = value.replaceAll(RegExp(r'[^0-9.-]'), '');
+      return double.tryParse(clean) ?? 0.0;
+    }
+    if (value is Map) {
+      // If it's a map like {"USD": 50}, take the first value
+      if (value.values.isNotEmpty) {
+        return numVal(value.values.first);
       }
-      return StoreSettings();
-    });
-  }
-
-  Future<double> _getTotalAmount(
-      String collection, DateTime start, DateTime end, String currency,
-      {String amountField = 'amount'}) async {
-    if (storeId.isEmpty) return 0.0;
-    var query = _firestore
-        .collection(collection)
-        .where('storeId', isEqualTo: storeId)
-        .where('currency', isEqualTo: currency)
-        .where('createdAt', isGreaterThanOrEqualTo: Timestamp.fromDate(start))
-        .where('createdAt', isLessThanOrEqualTo: Timestamp.fromDate(end));
-
-    final snapshot = await query.get();
-    double total = 0.0;
-    for (var doc in snapshot.docs) {
-      total += (doc.data()[amountField] as num?)?.toDouble() ?? 0.0;
     }
-    return total;
-  }
-
-  Future<Map<String, double>> getExecutiveOverviewData(
-      DateTime startDate, DateTime endDate, String currency) async {
-    if (storeId.isEmpty) return {};
-    final duration = endDate.difference(startDate);
-    final prevEndDate = startDate.subtract(const Duration(milliseconds: 1));
-    final prevStartDate = prevEndDate.subtract(duration);
-
-    final results = await Future.wait([
-      _getTotalAmount('incomes', startDate, endDate, currency,
-          amountField: 'amount'),
-      _getTotalAmount('expenses', startDate, endDate, currency),
-      _getTotalAmount('incomes', prevStartDate, prevEndDate, currency,
-          amountField: 'amount'),
-      getOutstandingDebts(currency),
-    ]);
-
-    final totalRevenue = results[0];
-    final totalExpenses = results[1];
-    final prevPeriodRevenue = results[2];
-    final outstandingDebits = results[3];
-    final netProfit = totalRevenue - totalExpenses;
-
-    final salesGrowth = prevPeriodRevenue > 0
-        ? ((totalRevenue - prevPeriodRevenue) / prevPeriodRevenue) * 100
-        : (totalRevenue > 0 ? 100.0 : 0.0);
-
-    return {
-      'totalRevenue': totalRevenue,
-      'totalExpenses': totalExpenses,
-      'netProfit': netProfit,
-      'salesGrowth': salesGrowth,
-      'outstandingDebits': outstandingDebits,
-    };
-  }
-
-  Future<double> getOutstandingDebts(String currency) async {
-    if (storeId.isEmpty) return 0.0;
-    final snapshot = await _firestore
-        .collection('debits')
-        .where('storeId', isEqualTo: storeId)
-        .where('currency', isEqualTo: currency)
-        .where('isPaid', isEqualTo: false)
-        .get();
-    double total = 0.0;
-    for (var doc in snapshot.docs) {
-      total += (doc.data()['amountDue'] as num?)?.toDouble() ?? 0.0;
-    }
-    return total;
-  }
-
-  Future<List<StaffPerformance>> getStaffPerformance(
-      DateTime startDate, DateTime endDate, String currency) async {
-    if (storeId.isEmpty) return [];
-    Map<String, StaffPerformance> staffData = {};
-
-    final salesSnapshot = await _firestore
-        .collection('sales')
-        .where('storeId', isEqualTo: storeId)
-        .where('currency', isEqualTo: currency)
-        .where('createdAt',
-            isGreaterThanOrEqualTo: Timestamp.fromDate(startDate))
-        .where('createdAt', isLessThanOrEqualTo: Timestamp.fromDate(endDate))
-        .get();
-
-    for (var doc in salesSnapshot.docs) {
-      final data = doc.data();
-      final userName = data['userName'] as String? ?? 'Unknown';
-      final totalAmount = (data['totalAmount'] as num?)?.toDouble() ?? 0.0;
-
-      staffData.update(
-        userName,
-        (value) => StaffPerformance(
-          userName: value.userName,
-          salesCount: value.salesCount + 1,
-          totalSales: value.totalSales + totalAmount,
-        ),
-        ifAbsent: () => StaffPerformance(
-          userName: userName,
-          salesCount: 1,
-          totalSales: totalAmount,
-        ),
-      );
-    }
-    final performanceList = staffData.values.toList();
-    performanceList.sort((a, b) => b.totalSales.compareTo(a.totalSales));
-    return performanceList;
-  }
-
-  Future<List<TransactionDetail>> getDetailedTransactions(String type,
-      DateTime startDate, DateTime endDate, String currency) async {
-    if (storeId.isEmpty) return [];
-
-    String collection;
-    switch (type) {
-      case 'revenue':
-        collection = 'incomes';
-        break;
-      case 'expenses':
-        collection = 'expenses';
-        break;
-      case 'debits':
-        collection = 'debits';
-        break;
-      default:
-        return [];
-    }
-
-    Query query = _firestore
-        .collection(collection)
-        .where('storeId', isEqualTo: storeId)
-        .where('currency', isEqualTo: currency)
-        .where('createdAt',
-            isGreaterThanOrEqualTo: Timestamp.fromDate(startDate))
-        .where('createdAt', isLessThanOrEqualTo: Timestamp.fromDate(endDate))
-        .orderBy('createdAt', descending: true);
-
-    final snapshot = await query.get();
-    return snapshot.docs
-        .map((doc) => TransactionDetail.fromFirestore(doc))
-        .toList();
-  }
-
-  Future<Map<int, double>> getRevenueByMonth(String currency) async {
-    if (storeId.isEmpty) return {};
-    Map<int, double> monthlyRevenue = {for (var i = 1; i <= 12; i++) i: 0.0};
-    final now = DateTime.now();
-    final startOfYear = DateTime(now.year, 1, 1);
-    final endOfYear = DateTime(now.year, 12, 31, 23, 59, 59);
-
-    final salesSnapshot = await _firestore
-        .collection('incomes')
-        .where('storeId', isEqualTo: storeId)
-        .where('currency', isEqualTo: currency)
-        .where('createdAt',
-            isGreaterThanOrEqualTo: Timestamp.fromDate(startOfYear))
-        .where('createdAt', isLessThanOrEqualTo: Timestamp.fromDate(endOfYear))
-        .get();
-
-    for (var doc in salesSnapshot.docs) {
-      final data = doc.data();
-      final amount = (data['amount'] as num?)?.toDouble() ?? 0.0;
-      final date = (data['createdAt'] as Timestamp).toDate();
-      monthlyRevenue.update(date.month, (value) => value + amount,
-          ifAbsent: () => amount);
-    }
-    return monthlyRevenue;
-  }
-
-  Future<Map<String, dynamic>> getInventoryInsights() async {
-    if (storeId.isEmpty)
-      return {'leastSelling': [], 'lowStock': [], 'mostSelling': []};
-
-    final productsSnapshot = await _firestore
-        .collection('products')
-        .where('storeId', isEqualTo: storeId)
-        .get();
-
-    final products = productsSnapshot.docs.map((doc) {
-      final data = doc.data();
-      return {
-        'name': data['name'] ?? 'Unknown',
-        'quantity': (data['quantity'] as num?)?.toDouble() ?? 0.0,
-        'lowStockThreshold':
-            (data['lowStockThreshold'] as num?)?.toDouble() ?? 5.0,
-        'salesCount': (data['salesCount'] as num?)?.toInt() ?? 0
-      };
-    }).toList();
-
-    final lowStock = products
-        .where((p) => (p['quantity'] as num) <= (p['lowStockThreshold'] as num))
-        .map((p) => ProductInsight(
-            name: p['name'] as String, value: p['quantity'] as num))
-        .toList();
-
-    products.sort(
-        (a, b) => (a['salesCount'] as int).compareTo(b['salesCount'] as int));
-    final leastSelling = products
-        .take(5)
-        .map((p) => ProductInsight(
-            name: p['name'] as String, value: p['salesCount'] as int))
-        .toList();
-
-    products.sort(
-        (a, b) => (b['salesCount'] as int).compareTo(a['salesCount'] as int));
-    final mostSelling = products
-        .take(5)
-        .map((p) => ProductInsight(
-            name: p['name'] as String, value: p['salesCount'] as int))
-        .toList();
-
-    return {
-      'leastSelling': leastSelling,
-      'lowStock': lowStock,
-      'mostSelling': mostSelling
-    };
-  }
-
-  Future<Map<String, dynamic>> getTimeBasedTrends(
-      DateTime startDate, DateTime endDate, String currency) async {
-    if (storeId.isEmpty) return {'byDay': {}, 'byHour': {}};
-
-    final salesSnapshot = await _firestore
-        .collection('sales')
-        .where('storeId', isEqualTo: storeId)
-        .where('currency', isEqualTo: currency)
-        .where('createdAt',
-            isGreaterThanOrEqualTo: Timestamp.fromDate(startDate))
-        .where('createdAt', isLessThanOrEqualTo: Timestamp.fromDate(endDate))
-        .get();
-
-    Map<int, double> byDay = {for (var i = 1; i <= 7; i++) i: 0.0};
-    Map<int, double> byHour = {for (var i = 0; i < 24; i++) i: 0.0};
-
-    for (var doc in salesSnapshot.docs) {
-      final data = doc.data();
-      final amount = (data['totalAmount'] as num?)?.toDouble() ?? 0.0;
-      final date = (data['createdAt'] as Timestamp).toDate();
-
-      byDay.update(date.weekday, (value) => value + amount,
-          ifAbsent: () => amount);
-      byHour.update(date.hour, (value) => value + amount,
-          ifAbsent: () => amount);
-    }
-
-    return {'byDay': byDay, 'byHour': byHour};
+    return 0.0;
   }
 }
 
-// --- Main Analytics Screen Widget ---
+// =============================================================================
+// 2. SKELETON WIDGET
+// =============================================================================
+
+class Skeleton extends StatefulWidget {
+  final double height;
+  final double width;
+  final double borderRadius;
+
+  const Skeleton(
+      {super.key,
+      required this.height,
+      this.width = double.infinity,
+      this.borderRadius = 8});
+
+  @override
+  State<Skeleton> createState() => _SkeletonState();
+}
+
+class _SkeletonState extends State<Skeleton>
+    with SingleTickerProviderStateMixin {
+  late AnimationController _controller;
+  late Animation<Color?> _colorAnimation;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+        duration: const Duration(milliseconds: 1000), vsync: this)
+      ..repeat(reverse: true);
+    _colorAnimation =
+        ColorTween(begin: Colors.grey.shade300, end: Colors.grey.shade100)
+            .animate(_controller);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _colorAnimation,
+      builder: (context, child) => Container(
+        height: widget.height,
+        width: widget.width,
+        decoration: BoxDecoration(
+          color: _colorAnimation.value,
+          borderRadius: BorderRadius.circular(widget.borderRadius),
+        ),
+      ),
+    );
+  }
+}
+
+// =============================================================================
+// 3. MAIN UI
+// =============================================================================
+
 class AnalyticsScreen extends StatefulWidget {
   const AnalyticsScreen({super.key});
   @override
@@ -371,33 +126,37 @@ class AnalyticsScreen extends StatefulWidget {
 }
 
 class _AnalyticsScreenState extends State<AnalyticsScreen> {
-  late AnalyticsFirebaseService _firebaseService;
+  late ApiService _apiService;
+
   String _selectedDateFilter = "Bishan";
   String _selectedCurrency = 'USD';
+  String _currentSectionFilter = "All"; // Filter State
   final Color _primaryBlue = const Color(0xFF0b65dd);
 
   late DateTime _startDate;
   late DateTime _endDate;
 
-  late Future<Map<String, dynamic>> _analyticsDataFuture;
+  late Future<AnalyticsPageData> _analyticsDataFuture;
   late Stream<StoreSettings> _settingsStream;
   StoreSettings _storeSettings = StoreSettings();
   bool _dataInitialized = false;
+
+  // Cache current data for PDF generation
+  AnalyticsPageData? _currentData;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (!_dataInitialized) {
-      final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
-      final storeId = authProvider.storeId ?? '';
-      _firebaseService = AnalyticsFirebaseService(storeId: storeId);
-      _settingsStream = _firebaseService.settingsStream;
-      _updateDateRangeAndFetchData();
+      _apiService = Provider.of<ApiService>(context, listen: false);
+      _settingsStream = _apiService.getSettingsStream();
+      _updateDateRangeLocal();
+      _fetchAnalyticsData();
       _dataInitialized = true;
     }
   }
 
-  void _updateDateRangeAndFetchData() {
+  void _updateDateRangeLocal() {
     final now = DateTime.now();
     switch (_selectedDateFilter) {
       case "Maanta":
@@ -407,6 +166,11 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
       case "Toddobaadkan":
         _startDate = now.subtract(const Duration(days: 7));
         _endDate = now;
+        break;
+      case "Bishii Hore":
+        _startDate = DateTime(now.year, now.month - 1, 1);
+        _endDate = DateTime(now.year, now.month, 0)
+            .add(const Duration(hours: 23, minutes: 59, seconds: 59));
         break;
       case "Sanadkan":
         _startDate = DateTime(now.year, 1, 1);
@@ -419,7 +183,181 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
         _endDate = DateTime(now.year, now.month + 1, 1)
             .subtract(const Duration(milliseconds: 1));
     }
+  }
+
+  void _updateDateRangeAndFetchData() {
+    if (_selectedDateFilter != "Custom") {
+      _updateDateRangeLocal();
+    }
     _fetchAnalyticsData();
+  }
+
+  // --- SMART CUSTOMER POPUP (Fetches Data Live) ---
+  void _showCustomerPreview(BuildContext context, dynamic customerSummary) {
+    final name = SafeParser.str(customerSummary['name']);
+    final api = Provider.of<ApiService>(context, listen: false);
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (context) => DraggableScrollableSheet(
+        initialChildSize: 0.7,
+        maxChildSize: 0.9,
+        minChildSize: 0.5,
+        builder: (_, controller) => Container(
+          decoration: BoxDecoration(
+            color: Theme.of(context).cardColor,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+          ),
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Header
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Expanded(
+                    child: Text(name,
+                        style: GoogleFonts.poppins(
+                            fontSize: 22, fontWeight: FontWeight.bold)),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              ),
+              const Divider(),
+
+              // LIVE DATA FETCH
+              Expanded(
+                child: FutureBuilder<SalesPageData>(
+                  // Fetch sales specifically for this customer name to get history & phone
+                  future: api.getSalesPageData(
+                      currency: _selectedCurrency,
+                      startDate: DateTime(2020),
+                      endDate: DateTime.now(),
+                      searchQuery: name, // Filter by name
+                      page: 1),
+                  builder: (context, snapshot) {
+                    if (snapshot.connectionState == ConnectionState.waiting) {
+                      return const Center(child: CircularProgressIndicator());
+                    }
+                    if (snapshot.hasError) {
+                      return const Center(
+                          child: Text("Failed to load customer details."));
+                    }
+
+                    final sales = snapshot.data?.salesList ?? [];
+
+                    // Extract phone/address from the most recent sale if available
+                    String phone = "Lama helin";
+                    if (sales.isNotEmpty) phone = sales.first.customerPhone;
+
+                    double totalSpent = 0;
+                    for (var s in sales) totalSpent += s.totalAmount;
+
+                    return ListView(
+                      controller: controller,
+                      children: [
+                        const SizedBox(height: 10),
+                        _infoRow(Icons.phone, "Phone: $phone"),
+                        const SizedBox(height: 8),
+                        _infoRow(Icons.monetization_on,
+                            "Wadarta Iibka: ${_formatNumber(totalSpent)}"),
+                        const SizedBox(height: 8),
+                        _infoRow(Icons.shopping_bag,
+                            "Iibkii ugu dambeeyay: ${sales.length} times"),
+                        const SizedBox(height: 24),
+                        Text("Taariikhda Iibka (Recent History)",
+                            style: GoogleFonts.poppins(
+                                fontWeight: FontWeight.bold, fontSize: 16)),
+                        const SizedBox(height: 12),
+                        if (sales.isEmpty)
+                          const Padding(
+                              padding: EdgeInsets.all(20),
+                              child: Text("No history found.")),
+                        ...sales
+                            .take(10)
+                            .map((sale) => ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: const Icon(Icons.receipt_long,
+                                      color: Colors.blueGrey),
+                                  title: Text(_formatNumber(sale.totalAmount),
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.bold)),
+                                  subtitle: Text(DateFormat('dd MMM yyyy')
+                                      .format(sale.createdAt.toDate())),
+                                  trailing: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8, vertical: 4),
+                                    decoration: BoxDecoration(
+                                        color: sale.debtAmount > 0
+                                            ? Colors.red.withOpacity(0.1)
+                                            : Colors.green.withOpacity(0.1),
+                                        borderRadius: BorderRadius.circular(8)),
+                                    child: Text(
+                                        sale.debtAmount > 0
+                                            ? "Deyn"
+                                            : "Bixiyay",
+                                        style: TextStyle(
+                                            fontSize: 12,
+                                            color: sale.debtAmount > 0
+                                                ? Colors.red
+                                                : Colors.green)),
+                                  ),
+                                ))
+                            .toList()
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _infoRow(IconData icon, String text) {
+    return Row(
+      children: [
+        Icon(icon, size: 20, color: _primaryBlue),
+        const SizedBox(width: 12),
+        Text(text,
+            style: GoogleFonts.poppins(fontSize: 15, color: Colors.grey[800])),
+      ],
+    );
+  }
+
+  Future<void> _selectCustomDate(BuildContext context) async {
+    final DateTimeRange? picked = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now(),
+      initialDateRange: DateTimeRange(start: _startDate, end: _endDate),
+      builder: (context, child) {
+        return Theme(
+          data: ThemeData.light().copyWith(
+            primaryColor: _primaryBlue,
+            colorScheme: ColorScheme.light(primary: _primaryBlue),
+          ),
+          child: child!,
+        );
+      },
+    );
+
+    if (picked != null) {
+      setState(() {
+        _startDate = picked.start;
+        _endDate = picked.end.copyWith(hour: 23, minute: 59, second: 59);
+        _selectedDateFilter = "Custom";
+      });
+      _fetchAnalyticsData();
+    }
   }
 
   Future<void> _handleRefresh() async {
@@ -428,200 +366,641 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
 
   void _fetchAnalyticsData() {
     setState(() {
-      _analyticsDataFuture = _fetchAllData(_selectedCurrency);
+      _analyticsDataFuture = _apiService
+          .getAnalyticsPageData(_startDate, _endDate, _selectedCurrency)
+          .then((data) {
+        _currentData = data;
+        return data;
+      });
     });
-  }
-
-  Future<Map<String, dynamic>> _fetchAllData(String currency) async {
-    final results = await Future.wait([
-      _firebaseService.getExecutiveOverviewData(_startDate, _endDate, currency),
-      _firebaseService.getStaffPerformance(_startDate, _endDate, currency),
-      _firebaseService.getRevenueByMonth(currency),
-      _firebaseService.getInventoryInsights(),
-      _firebaseService.getTimeBasedTrends(_startDate, _endDate, currency),
-    ]);
-    return {
-      'overview': results[0],
-      'staffPerformance': results[1],
-      'performance': results[2],
-      'inventory': results[3],
-      'trends': results[4],
-    };
   }
 
   String _formatNumber(double amount, {bool isCompact = false}) {
     final symbol = _selectedCurrency == 'USD' ? '\$' : '$_selectedCurrency ';
-    final decimalDigits = _selectedCurrency == 'USD' ? 2 : 0;
-
     if (isCompact && amount.abs() >= 1000) {
       return NumberFormat.compactCurrency(
               decimalDigits: 1, symbol: symbol, locale: 'en_US')
           .format(amount);
     }
     return NumberFormat.currency(
-            locale: 'en_US', symbol: symbol, decimalDigits: decimalDigits)
+            locale: 'en_US', symbol: symbol, decimalDigits: 2)
         .format(amount);
+  }
+
+  void _showReportDialog(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (context) {
+        return Container(
+          decoration: const BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+          ),
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text("Download Report",
+                      style: GoogleFonts.poppins(
+                          fontSize: 20, fontWeight: FontWeight.bold)),
+                  IconButton(
+                      onPressed: () => Navigator.pop(context),
+                      icon: const Icon(Ionicons.close)),
+                ],
+              ),
+              const Divider(),
+              const SizedBox(height: 16),
+              Text("Select Period:",
+                  style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                children: [
+                  _reportButton("Maanta", () => _generateLocalPdf("Maanta")),
+                  _reportButton(
+                      "Toddobaadkan", () => _generateLocalPdf("Toddobaadkan")),
+                  _reportButton("Bishan", () => _generateLocalPdf("Bishan")),
+                  _reportButton(
+                      "Bishii Hore", () => _generateLocalPdf("Bishii Hore")),
+                  _reportButton(
+                      "Sanadkan", () => _generateLocalPdf("Sanadkan")),
+                ],
+              ),
+              const SizedBox(height: 24),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(context);
+                    _selectCustomDate(context).then((_) {
+                      Future.delayed(const Duration(seconds: 1), () {
+                        _generateLocalPdf("Custom");
+                      });
+                    });
+                  },
+                  icon: const Icon(Ionicons.calendar_outline,
+                      color: Colors.white),
+                  label: const Text("Custom Range",
+                      style: TextStyle(color: Colors.white)),
+                  style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.black,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12))),
+                ),
+              )
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _reportButton(String label, VoidCallback onTap) {
+    return OutlinedButton(
+      onPressed: () {
+        Navigator.pop(context);
+        onTap();
+      },
+      style: OutlinedButton.styleFrom(
+        foregroundColor: _primaryBlue,
+        side: BorderSide(color: _primaryBlue),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      ),
+      child: Text(label, style: const TextStyle(fontWeight: FontWeight.bold)),
+    );
+  }
+
+  Future<void> _generateLocalPdf(String period) async {
+    if (_currentData == null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text("Xogta wali ma dhamaan")));
+      return;
+    }
+    final storeDetails = await _apiService.getStoreDetails();
+    final auth = Provider.of<AppAuthProvider>(context, listen: false);
+
+    final financeKpis = _currentData!.financeData['kpis'] as List? ?? [];
+    final reportSummary = {
+      'totalSales': SafeParser.numVal(
+          financeKpis.isNotEmpty ? financeKpis[0]['value'] : 0),
+      'totalExpenses': SafeParser.numVal(
+          financeKpis.length > 1 ? financeKpis[1]['value'] : 0),
+      'netProfit': SafeParser.numVal(
+          financeKpis.length > 2 ? financeKpis[2]['value'] : 0),
+      'totalDebts': SafeParser.numVal(
+          (_currentData!.debtsData['kpis'] as List).isNotEmpty
+              ? _currentData!.debtsData['kpis'][0]['value']
+              : 0),
+    };
+
+    final Uint8List pdfBytes = await PdfTemplates.generateBusinessSummary(
+      kpis: reportSummary,
+      store: storeDetails,
+      planId: auth.subscriptionPlanId ?? 'trial',
+      templatePreference: _storeSettings.invoiceTemplate,
+    );
+
+    await Printing.layoutPdf(
+        onLayout: (format) async => pdfBytes, name: 'Warbixinta_${period}.pdf');
   }
 
   @override
   Widget build(BuildContext context) {
     final isDarkMode = Theme.of(context).brightness == Brightness.dark;
+
     return Scaffold(
       backgroundColor:
           isDarkMode ? const Color(0xFF121212) : const Color(0xFFF7F8FC),
       body: StreamBuilder<StoreSettings>(
-          stream: _settingsStream,
-          builder: (context, settingsSnapshot) {
-            if (settingsSnapshot.hasData) {
-              final newSettings = settingsSnapshot.data!;
-              if (newSettings.currencies.join(',') !=
-                  _storeSettings.currencies.join(',')) {
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  setState(() {
-                    _storeSettings = newSettings;
-                    if (!newSettings.currencies.contains(_selectedCurrency)) {
-                      _selectedCurrency = newSettings.currencies.isNotEmpty
-                          ? newSettings.currencies.first
-                          : 'USD';
-                    }
-                    _fetchAnalyticsData();
-                  });
-                });
-              }
-              _storeSettings = newSettings;
+        stream: _settingsStream,
+        builder: (context, settingsSnapshot) {
+          if (settingsSnapshot.hasData) {
+            _storeSettings = settingsSnapshot.data!;
+            if (!_storeSettings.currencies.contains(_selectedCurrency) &&
+                _storeSettings.currencies.isNotEmpty) {
+              _selectedCurrency = _storeSettings.currencies.first;
             }
+          }
 
-            return RefreshIndicator(
-              onRefresh: _handleRefresh,
-              child: ListView(
-                padding: EdgeInsets.zero,
-                children: [
-                  _buildHeader(isDarkMode),
-                  FutureBuilder<Map<String, dynamic>>(
-                    future: _analyticsDataFuture,
-                    builder: (context, snapshot) {
-                      if (snapshot.connectionState == ConnectionState.waiting) {
-                        return const SizedBox(
-                            height: 500,
-                            child: Center(child: CircularProgressIndicator()));
-                      }
-                      if (snapshot.hasError) {
-                        return Center(
-                            child: Padding(
-                          padding: const EdgeInsets.all(20.0),
-                          child: Text('Error loading data: ${snapshot.error}'),
-                        ));
-                      }
-                      if (!snapshot.hasData || snapshot.data == null) {
-                        return const Center(child: Text("No data available."));
-                      }
+          return RefreshIndicator(
+            onRefresh: _handleRefresh,
+            child: ListView(
+              padding: EdgeInsets.zero,
+              children: [
+                _buildHeader(isDarkMode),
+                FutureBuilder<AnalyticsPageData>(
+                  future: _analyticsDataFuture,
+                  builder: (context, snapshot) {
+                    if (snapshot.connectionState == ConnectionState.waiting) {
+                      return _buildCompleteSkeleton();
+                    }
+                    if (snapshot.hasError) {
+                      return Center(
+                          child: Padding(
+                        padding: const EdgeInsets.all(20),
+                        child: Text("Error: ${snapshot.error}"),
+                      ));
+                    }
+                    if (!snapshot.hasData) {
+                      return const Center(child: Text("No Data"));
+                    }
 
-                      final overviewData =
-                          snapshot.data!['overview'] as Map<String, double>;
-                      final staffPerformanceData = snapshot
-                          .data!['staffPerformance'] as List<StaffPerformance>;
-                      final performanceData =
-                          snapshot.data!['performance'] as Map<int, double>;
-                      final inventoryData =
-                          snapshot.data!['inventory'] as Map<String, dynamic>;
-                      final trendsData =
-                          snapshot.data!['trends'] as Map<String, dynamic>;
+                    final data = snapshot.data!;
+                    _currentData = data;
 
-                      return Padding(
-                        padding: const EdgeInsets.all(16.0),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            _buildDateFilterBar(),
-                            const SizedBox(height: 24),
-                            _SectionHeader(title: "Dulmar Guud"),
-                            const SizedBox(height: 16),
-                            _buildExecutiveOverview(overviewData),
-                            const SizedBox(height: 24),
-                            _SectionHeader(title: "Koboca Dakhliga"),
-                            const SizedBox(height: 16),
-                            _buildPerformanceChart(performanceData),
-                            const SizedBox(height: 24),
-                            _RevenueExpensePieCard(
-                                overviewData: overviewData,
-                                formatNumber: _formatNumber),
-                            const SizedBox(height: 24),
-                            _SectionHeader(
-                                title: "Isbedelka Waqtiga Ku Salaysan"),
-                            const SizedBox(height: 16),
-                            _buildTimeBasedTrends(trendsData),
-                            const SizedBox(height: 24),
-                            _SectionHeader(title: "Waxqabadka Shaqaalaha"),
-                            const SizedBox(height: 16),
-                            _buildStaffPerformance(staffPerformanceData),
-                            const SizedBox(height: 24),
-                            _SectionHeader(title: "Xogta Alaabta"),
-                            const SizedBox(height: 16),
-                            _buildInventoryInsights(inventoryData),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-                ],
-              ),
-            );
-          }),
+                    // -- Data Extraction (Using SafeParser) --
+                    // Finance
+                    final financeKpis = data.financeData['kpis'] as List? ?? [];
+                    final totalRevenue = financeKpis.isNotEmpty
+                        ? SafeParser.numVal(financeKpis[0]['value'])
+                        : 0.0;
+                    final totalExpenses = financeKpis.length > 1
+                        ? SafeParser.numVal(financeKpis[1]['value'])
+                        : 0.0;
+                    final netProfit = financeKpis.length > 2
+                        ? SafeParser.numVal(financeKpis[2]['value'])
+                        : 0.0;
+                    final expenseBreakdown = (data.financeData['tables']
+                            ?['expenseBreakdown'] as List? ??
+                        []);
+
+                    // Sales
+                    final salesTrend =
+                        (data.salesData['charts']?['salesTrend'] as List? ??
+                            []);
+                    final paymentMethods =
+                        (data.salesData['charts']?['paymentMethods'] as List? ??
+                            []);
+                    final salesByCategory = (data.salesData['tables']
+                            ?['salesByCategory'] as List? ??
+                        []);
+                    final salesKPIs = data.salesData['kpis'] as List? ?? [];
+                    final totalTxns = salesKPIs.length > 2
+                        ? SafeParser.numVal(salesKPIs[2]['value'])
+                        : 0;
+
+                    // Inventory
+                    final fastMoving =
+                        (data.inventoryData['tables']?['fastMoving'] as List? ??
+                            []);
+                    final slowMoving =
+                        (data.inventoryData['tables']?['slowMoving'] as List? ??
+                            []);
+                    final lowStock =
+                        (data.inventoryData['tables']?['lowStock'] as List? ??
+                            []);
+                    final stockValuation = (data.inventoryData['tables']
+                            ?['stockValuation'] as List? ??
+                        []);
+                    final stockValueByCategory = (data.inventoryData['charts']
+                            ?['stockValueByCategory'] as List? ??
+                        []);
+
+                    // Calculate Stock Total Value correctly
+                    double totalStockValue = 0;
+                    for (var v in stockValuation) {
+                      totalStockValue += SafeParser.numVal(v['value']);
+                    }
+
+                    // HR
+                    final staffIncomes =
+                        (data.hrData['tables']?['staffIncomes'] as List? ?? []);
+                    final staffExpenses =
+                        (data.hrData['tables']?['staffExpenses'] as List? ??
+                            []);
+
+                    // Customers & Suppliers
+                    final topCustomers = (data.customersData['tables']
+                            ?['topCustomers'] as List? ??
+                        []);
+                    final topSuppliers = (data.customersData['tables']
+                            ?['topSuppliers'] as List? ??
+                        []);
+
+                    // Debts
+                    final debtsKpis = (data.debtsData['kpis'] as List? ?? []);
+                    final totalOutstanding = debtsKpis.isNotEmpty
+                        ? SafeParser.numVal(debtsKpis[0]['value'])
+                        : 0.0;
+                    final totalCollected = debtsKpis.length > 1
+                        ? SafeParser.numVal(debtsKpis[1]['value'])
+                        : 0.0;
+                    final topDebtors =
+                        (data.debtsData['tables']?['topDebtors'] as List? ??
+                            []);
+
+                    return Padding(
+                      padding: const EdgeInsets.all(16.0),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _buildDateFilterBar(),
+                          const SizedBox(height: 24),
+                          _SectionHeader(title: "Dulmar Guud (Overview)"),
+                          const SizedBox(height: 16),
+                          _buildExecutiveOverview(totalRevenue, totalExpenses,
+                              netProfit, totalOutstanding),
+                          const SizedBox(height: 30),
+                          _SectionHeader(title: "Isbedelka Iibka (Trends)"),
+                          const SizedBox(height: 16),
+                          _ModernChartCard(
+                              data: salesTrend, color: _primaryBlue),
+                          const SizedBox(height: 30),
+                          _buildSectionFilter(),
+                          const SizedBox(height: 24),
+                          ..._buildFilteredContent(
+                            filter: _currentSectionFilter,
+                            revenue: totalRevenue,
+                            expenses: totalExpenses,
+                            profit: netProfit,
+                            outstanding: totalOutstanding,
+                            collected: totalCollected,
+                            stockValue: totalStockValue,
+                            salesTrend: salesTrend,
+                            staffIncomes: staffIncomes,
+                            staffExpenses: staffExpenses,
+                            fastMoving: fastMoving,
+                            slowMoving: slowMoving,
+                            lowStock: lowStock,
+                            topCustomers: topCustomers,
+                            topSuppliers: topSuppliers,
+                            paymentMethods: paymentMethods,
+                            salesByCategory: salesByCategory,
+                            expenseBreakdown: expenseBreakdown,
+                            stockValuation: stockValuation,
+                            stockValueByCategory: stockValueByCategory,
+                            topDebtors: topDebtors,
+                            totalTxns: totalTxns.toInt(),
+                          ),
+                          const SizedBox(height: 50),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ),
+          );
+        },
+      ),
     );
   }
 
+  // ===========================================================================
+  // FILTER LOGIC
+  // ===========================================================================
+
+  Widget _buildSectionFilter() {
+    final sections = [
+      "All",
+      "Sales",
+      "Inventory",
+      "Finance",
+      "Staff",
+      "Customers"
+    ];
+    return SizedBox(
+      height: 45,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: sections.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 10),
+        itemBuilder: (context, index) {
+          final section = sections[index];
+          final isSelected = _currentSectionFilter == section;
+          return ChoiceChip(
+            label: Text(section),
+            selected: isSelected,
+            onSelected: (_) => setState(() => _currentSectionFilter = section),
+            selectedColor: _primaryBlue,
+            labelStyle: GoogleFonts.poppins(
+                fontSize: 14,
+                color: isSelected ? Colors.white : Colors.grey[700],
+                fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500),
+            backgroundColor: Theme.of(context).cardColor,
+            elevation: isSelected ? 4 : 0,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(24),
+                side: BorderSide(
+                    color: isSelected
+                        ? Colors.transparent
+                        : Colors.grey.withOpacity(0.2))),
+          );
+        },
+      ),
+    );
+  }
+
+  List<Widget> _buildFilteredContent({
+    required String filter,
+    required double revenue,
+    required double expenses,
+    required double profit,
+    required double outstanding,
+    required double collected,
+    required double stockValue,
+    required List salesTrend,
+    required List staffIncomes,
+    required List staffExpenses,
+    required List fastMoving,
+    required List slowMoving,
+    required List lowStock,
+    required List topCustomers,
+    required List topSuppliers,
+    required List paymentMethods,
+    required List salesByCategory,
+    required List expenseBreakdown,
+    required List stockValuation,
+    required List stockValueByCategory,
+    required List topDebtors,
+    required int totalTxns,
+  }) {
+    List<Widget> widgets = [];
+    double margin = revenue > 0 ? (profit / revenue) * 100 : 0;
+    int newCustomers = topCustomers.length;
+
+    if (filter == "All" || filter == "Finance") {
+      widgets.addAll([
+        _SectionHeader(title: "3. Dakhliga vs Kharashka (Pie)"),
+        const SizedBox(height: 16),
+        _RevenueExpensePieCard(totalRevenue: revenue, totalExpenses: expenses),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "4. Xisaab Xir (Financial Summary)"),
+        const SizedBox(height: 16),
+        _buildFinanceSummaryCard(revenue, expenses, profit),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "5. Kala-baxa Kharashyada"),
+        const SizedBox(height: 16),
+        _buildExpenseBreakdownList(expenseBreakdown),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "6. Qiyaasta Zakada (Zakat)"),
+        const SizedBox(height: 16),
+        _buildZakatCalculator(revenue, profit, stockValue, outstanding),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "7. Profit Margin"),
+        const SizedBox(height: 16),
+        _buildProfitMarginCard(margin),
+      ]);
+    }
+
+    if (filter == "All" || filter == "Sales") {
+      widgets.addAll([
+        const SizedBox(height: 30),
+        _SectionHeader(title: "8. Qaababka Lacag-bixinta"),
+        const SizedBox(height: 16),
+        _buildPaymentMethodsList(paymentMethods),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "9. Iibka Qaybaha (Categories)"),
+        const SizedBox(height: 16),
+        _buildSalesByCategoryModern(salesByCategory),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "10. Celceliska Macmiilka (Avg Spend)"),
+        const SizedBox(height: 16),
+        _buildAvgCustomerSpend(
+            revenue, topCustomers.isNotEmpty ? topCustomers.length : 1),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "11. Wadarta Iibka (Transactions)"),
+        const SizedBox(height: 16),
+        _buildSimpleStatCard(
+            "Transactions", "$totalTxns", Ionicons.receipt, Colors.blue),
+      ]);
+    }
+
+    if (filter == "All" || filter == "Inventory") {
+      widgets.addAll([
+        const SizedBox(height: 30),
+        _SectionHeader(title: "12. Ugu Iibka Badan (Best Selling)"),
+        const SizedBox(height: 16),
+        _buildBestSellingListModern(fastMoving),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "13. Alaabta Yaraatay (Low Stock)"),
+        const SizedBox(height: 16),
+        _buildLowStockGridModern(lowStock),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "14. Qiimaynta Bakhaarka (Valuation)"),
+        const SizedBox(height: 16),
+        _buildInventoryValuationCard(stockValuation),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "15. Stock Value by Category"),
+        const SizedBox(height: 16),
+        _buildCategoryStockValueList(stockValueByCategory),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "16. Alaabta Socon Weyday (Slow Moving)"),
+        const SizedBox(height: 16),
+        _buildSlowMovingTile(slowMoving),
+      ]);
+    }
+
+    if (filter == "All" || filter == "Staff") {
+      widgets.addAll([
+        const SizedBox(height: 30),
+        _SectionHeader(title: "17. Waxqabadka Shaqaalaha (Income)"),
+        const SizedBox(height: 16),
+        _buildModernStaffList(staffIncomes, isIncome: true),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "18. Kharashka Shaqaalaha (Expenses)"),
+        const SizedBox(height: 16),
+        _buildModernStaffList(staffExpenses, isIncome: false),
+      ]);
+    }
+
+    if (filter == "All" || filter == "Customers") {
+      widgets.addAll([
+        const SizedBox(height: 30),
+        _SectionHeader(title: "19. Macaamiisha Ugu Fiican"),
+        const SizedBox(height: 16),
+        _buildTopCustomersList(topCustomers),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "20. Alaab-qeybiyeyaasha (Suppliers)"),
+        const SizedBox(height: 16),
+        _buildTopSuppliersList(topSuppliers),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "21. Xaaladda Deynta (Debt Health)"),
+        const SizedBox(height: 16),
+        _buildDebtHealthCardModern(collected, outstanding),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "22. Dadka Deynta Lagu Leeyahay (Debtors)"),
+        const SizedBox(height: 16),
+        _buildTopDebtorsList(topDebtors),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "23. Macaamiil Cusub"),
+        const SizedBox(height: 16),
+        _buildSimpleStatCard("New Customers", "$newCustomers",
+            Ionicons.person_add, Colors.purple),
+      ]);
+    }
+
+    if (filter == "All") {
+      widgets.addAll([
+        const SizedBox(height: 30),
+        _SectionHeader(title: "24. Talooyin Caqli ah (Smart Insights)"),
+        const SizedBox(height: 16),
+        _buildSmartInsights(
+            profit, revenue, expenses, lowStock.length, slowMoving.length),
+        const SizedBox(height: 30),
+        _SectionHeader(title: "25. Visit Web Version"),
+        const SizedBox(height: 16),
+        _buildWebLinkButton(),
+      ]);
+    }
+
+    return widgets;
+  }
+
+  // ===========================================================================
+  // WIDGETS
+  // ===========================================================================
+
   Widget _buildHeader(bool isDarkMode) {
-    final headerColor = isDarkMode ? const Color(0xFF121212) : _primaryBlue;
+    // Get the top safe area dynamically
+    final topPadding = MediaQuery.of(context).padding.top;
+
     return Container(
-      padding: const EdgeInsets.fromLTRB(16, 40, 16, 16),
+      width: double.infinity,
+      // INCREASED HEIGHT:
+      // - Top: topPadding + 20 (was +10)
+      // - Bottom: 24 (was 16)
+      padding: EdgeInsets.fromLTRB(20, topPadding + 20, 20, 24),
       decoration: BoxDecoration(
-          color: headerColor,
-          borderRadius:
-              const BorderRadius.only(bottomLeft: Radius.circular(30))),
+        gradient: LinearGradient(
+          colors: isDarkMode
+              ? [const Color(0xFF1F1F1F), const Color(0xFF121212)]
+              : [_primaryBlue, _primaryBlue.withBlue(200)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        // ROUNDED EDGE ON LEFT SIDE NOW
+        borderRadius: const BorderRadius.only(
+          bottomLeft: Radius.circular(30),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: _primaryBlue.withOpacity(0.3),
+            blurRadius: 15,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text("Falanqayn",
-                  style: GoogleFonts.poppins(
-                      color: Colors.white,
-                      fontSize: 28,
-                      fontWeight: FontWeight.bold)),
-              IconButton(
-                  onPressed: _showDownloadOptions,
-                  icon: const Icon(Icons.download, color: Colors.white)),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text("Reports & Analytics",
+                      style: GoogleFonts.poppins(
+                          color: Colors.white70,
+                          fontSize: 14, // Restored font size slightly
+                          fontWeight: FontWeight.w500)),
+                  const SizedBox(height: 4),
+                  Text("Falanqayn",
+                      style: GoogleFonts.poppins(
+                          color: Colors.white,
+                          fontSize: 28, // Made text bigger again
+                          fontWeight: FontWeight.bold)),
+                ],
+              ),
+              GestureDetector(
+                onTap: () => _showReportDialog(context),
+                child: Container(
+                  padding: const EdgeInsets.all(10), // Bigger button area
+                  decoration: BoxDecoration(
+                      color: Colors.white.withOpacity(0.2),
+                      borderRadius: BorderRadius.circular(12)),
+                  child: const Icon(Ionicons.document_text_outline,
+                      color: Colors.white, size: 24),
+                ),
+              ),
             ],
           ),
-          const SizedBox(height: 12),
+
+          const SizedBox(height: 16), // More breathing room
+
           if (_storeSettings.currencies.isNotEmpty)
-            CupertinoSlidingSegmentedControl<String>(
-              groupValue: _selectedCurrency,
-              backgroundColor:
-                  isDarkMode ? Colors.black54 : Colors.white.withOpacity(0.2),
-              thumbColor: Colors.white,
-              onValueChanged: (value) {
-                if (value != null) {
-                  setState(() => _selectedCurrency = value);
-                  _fetchAnalyticsData();
-                }
-              },
-              children: {
-                for (var currency in _storeSettings.currencies)
-                  currency: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    child: Text(
-                      currency,
-                      style: GoogleFonts.poppins(
-                        fontWeight: FontWeight.w600,
-                        color: _selectedCurrency == currency
-                            ? headerColor
-                            : Colors.white,
-                      ),
-                    ),
-                  ),
-              },
+            Container(
+              padding: const EdgeInsets.symmetric(
+                  horizontal: 12, vertical: 6), // Taller dropdown
+              decoration: BoxDecoration(
+                  color: Colors.white.withOpacity(0.2),
+                  borderRadius: BorderRadius.circular(20)),
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<String>(
+                  value: _selectedCurrency,
+                  dropdownColor: const Color(0xFF1E293B),
+                  icon: const Icon(Ionicons.chevron_down,
+                      size: 16, color: Colors.white),
+                  isDense: true,
+                  style: GoogleFonts.poppins(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600),
+                  items: _storeSettings.currencies.map((String currency) {
+                    return DropdownMenuItem<String>(
+                      value: currency,
+                      child: Text(currency),
+                    );
+                  }).toList(),
+                  onChanged: (value) {
+                    if (value != null) {
+                      setState(() => _selectedCurrency = value);
+                      _fetchAnalyticsData();
+                    }
+                  },
+                ),
+              ),
             ),
         ],
       ),
@@ -629,467 +1008,777 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   }
 
   Widget _buildDateFilterBar() {
-    final filters = ["Maanta", "Toddobaadkan", "Bishan", "Sanadkan"];
+    final filters = [
+      "Maanta",
+      "Toddobaadkan",
+      "Bishan",
+      "Bishii Hore",
+      "Sanadkan",
+      "Custom"
+    ];
     return SizedBox(
       height: 40,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
         itemCount: filters.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 10),
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
         itemBuilder: (context, index) {
           final filter = filters[index];
           final isSelected = _selectedDateFilter == filter;
           return ChoiceChip(
-            label: Text(filter),
+            label: Text(filter, style: const TextStyle(fontSize: 12)),
             selected: isSelected,
             onSelected: (_) {
-              setState(() {
-                _selectedDateFilter = filter;
-                _updateDateRangeAndFetchData();
-              });
+              if (filter == "Custom") {
+                _selectCustomDate(context);
+              } else {
+                setState(() {
+                  _selectedDateFilter = filter;
+                  _updateDateRangeAndFetchData();
+                });
+              }
             },
             labelStyle: GoogleFonts.poppins(
                 color: isSelected
                     ? Colors.white
                     : Theme.of(context).textTheme.bodyLarge?.color,
-                fontWeight: FontWeight.w600),
+                fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500),
             selectedColor: _primaryBlue,
             backgroundColor: Theme.of(context).cardColor,
             shape:
                 RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-            side: BorderSide.none,
+            side: BorderSide(
+                color: isSelected
+                    ? Colors.transparent
+                    : Colors.grey.withOpacity(0.2)),
           );
         },
       ),
     );
   }
 
-  Widget _buildExecutiveOverview(Map<String, double> data) {
-    final metrics = [
-      AnalyticsMetric(
-          title: "Dakhliga",
-          value: _formatNumber(data['totalRevenue'] ?? 0.0, isCompact: true),
-          change: "${(data['salesGrowth'] ?? 0.0).toStringAsFixed(1)}%",
-          icon: Ionicons.cash_outline,
-          color: Colors.green,
-          isGrowth: (data['salesGrowth'] ?? 0.0) >= 0,
-          type: 'revenue'),
-      AnalyticsMetric(
-          title: "Kharashka",
-          value: _formatNumber(data['totalExpenses'] ?? 0.0, isCompact: true),
-          change: "",
-          icon: Ionicons.wallet_outline,
-          color: Colors.red,
-          isGrowth: false,
-          type: 'expenses'),
-      AnalyticsMetric(
-          title: "Faa'iidada",
-          value: _formatNumber(data['netProfit'] ?? 0.0, isCompact: true),
-          change: "",
-          icon: Ionicons.trending_up_outline,
-          color: (data['netProfit'] ?? 0.0) >= 0 ? _primaryBlue : Colors.orange,
-          isGrowth: (data['netProfit'] ?? 0.0) >= 0,
-          type: 'profit'),
-      AnalyticsMetric(
-          title: "Deymaha Maqan",
-          value:
-              _formatNumber(data['outstandingDebits'] ?? 0.0, isCompact: true),
-          change: "",
-          icon: Ionicons.document_text_outline,
-          color: Colors.purple,
-          isGrowth: false,
-          type: 'debits'),
-    ];
-    return GridView.builder(
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 2,
-          crossAxisSpacing: 16,
-          mainAxisSpacing: 16,
-          childAspectRatio: 1.6),
-      itemCount: metrics.length,
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      itemBuilder: (context, index) => _AnalyticsMetricCard(
-          metric: metrics[index],
-          onTap: () => _navigateToDetail(metrics[index])),
+  Widget _buildSalesByCategoryModern(List<dynamic> cats) {
+    if (cats.isEmpty) return _emptyState("No Data");
+    final sorted = List.from(cats);
+    sorted.sort((a, b) => SafeParser.numVal(b['revenue'])
+        .compareTo(SafeParser.numVal(a['revenue'])));
+    final topCats = sorted.take(10).toList();
+    final maxVal =
+        topCats.isNotEmpty ? SafeParser.numVal(topCats[0]['revenue']) : 1.0;
+
+    return Column(
+      children: topCats.map((c) {
+        final val = SafeParser.numVal(c['revenue']);
+        final pct = maxVal > 0 ? val / maxVal : 0.0;
+        return Container(
+          margin: const EdgeInsets.only(bottom: 12),
+          child: Column(
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(SafeParser.str(c['name']),
+                      style: GoogleFonts.poppins(
+                          fontSize: 13, fontWeight: FontWeight.w600)),
+                  Text(_formatNumber(val, isCompact: true),
+                      style: GoogleFonts.poppins(
+                          fontSize: 13, fontWeight: FontWeight.bold)),
+                ],
+              ),
+              const SizedBox(height: 6),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: pct,
+                  minHeight: 8,
+                  backgroundColor: Colors.grey.shade100,
+                  color: Colors.blueAccent,
+                ),
+              ),
+            ],
+          ),
+        );
+      }).toList(),
     );
   }
 
-  Widget _buildPerformanceChart(Map<int, double> data) {
-    if (data.isEmpty) {
-      return const SizedBox(
-          height: 250,
-          child: Center(child: Text("Xog waxqabad ah lama helin.")));
-    }
-    return _PerformanceChartWidget(data: data, formatNumber: _formatNumber);
+  // --- FIXED: Best Selling ($0.00 Fix) ---
+  Widget _buildBestSellingListModern(List<dynamic> products) {
+    if (products.isEmpty) return _emptyState("Lama helin alaab.");
+    final topProducts = products.take(10).toList();
+
+    return Column(
+      children: topProducts.asMap().entries.map((entry) {
+        final index = entry.key;
+        final p = entry.value;
+        // 🔥 FIX 1: Aggressive fallback for Revenue
+        double val = SafeParser.numVal(p['revenue']);
+        if (val == 0) val = SafeParser.numVal(p['totalAmount']);
+        if (val == 0) val = SafeParser.numVal(p['total']);
+        if (val == 0) val = SafeParser.numVal(p['value']);
+
+        final qty = SafeParser.numVal(
+            p['unitsSold'] ?? p['count'] ?? p['quantity'] ?? p['qty']);
+
+        // 🔥 FIX 2: If still 0, try price * qty
+        if (val == 0 && qty > 0) {
+          val = (SafeParser.numVal(p['price']) * qty);
+        }
+
+        return Container(
+          margin: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: Theme.of(context).cardColor,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: Colors.grey.withOpacity(0.1)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 30,
+                height: 30,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color:
+                      index < 3 ? Colors.amber.shade100 : Colors.grey.shade100,
+                  shape: BoxShape.circle,
+                ),
+                child: Text("${index + 1}",
+                    style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        color: index < 3
+                            ? Colors.amber.shade800
+                            : Colors.grey.shade700)),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(SafeParser.str(p['name']),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.poppins(
+                            fontWeight: FontWeight.w600, fontSize: 13)),
+                    Text("${qty.toInt()} Sold",
+                        style: GoogleFonts.poppins(
+                            fontSize: 11, color: Colors.grey)),
+                  ],
+                ),
+              ),
+              Text(_formatNumber(val),
+                  style: GoogleFonts.poppins(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
+                      color: Colors.green)),
+            ],
+          ),
+        );
+      }).toList(),
+    );
   }
 
-  Widget _buildStaffPerformance(List<StaffPerformance> staffData) {
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _buildLowStockGridModern(List<dynamic> products) {
+    if (products.isEmpty) {
+      return Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+            color: Colors.green.withOpacity(0.1),
+            borderRadius: BorderRadius.circular(12)),
+        child: Row(
           children: [
-            if (staffData.isEmpty)
-              const Center(
-                  child: Padding(
-                padding: EdgeInsets.symmetric(vertical: 16.0),
-                child: Text("Xog shaqaale looma helin xilligan."),
-              ))
-            else
-              ...staffData.map((p) => ListTile(
-                    title: Text(p.userName,
-                        style:
-                            GoogleFonts.poppins(fontWeight: FontWeight.w600)),
-                    subtitle: Text(
-                        "${p.salesCount} iib | Celcelis: ${_formatNumber(p.averageSale)}"),
-                    trailing: Text(_formatNumber(p.totalSales),
-                        style: GoogleFonts.poppins(
-                            fontWeight: FontWeight.bold, color: Colors.green)),
-                  )),
+            const Icon(Ionicons.checkmark_circle, color: Colors.green),
+            const SizedBox(width: 12),
+            Expanded(
+                child: Text("Dhamaan alaabtu way ku filan tahay.",
+                    style: GoogleFonts.poppins(color: Colors.green.shade800))),
+          ],
+        ),
+      );
+    }
+    return GridView.builder(
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 2,
+          childAspectRatio: 2.5,
+          crossAxisSpacing: 12,
+          mainAxisSpacing: 12),
+      itemCount: products.take(10).length,
+      itemBuilder: (c, i) => Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+            color: Colors.red.withOpacity(0.05),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: Colors.red.withOpacity(0.2))),
+        child: Row(
+          children: [
+            Icon(Ionicons.alert_circle, color: Colors.red.shade400, size: 20),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(SafeParser.str(products[i]['name']),
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.poppins(
+                          fontWeight: FontWeight.w600, fontSize: 12)),
+                  Text("Qty: ${products[i]['qty']}",
+                      style: GoogleFonts.poppins(
+                          color: Colors.red,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 11)),
+                ],
+              ),
+            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildTimeBasedTrends(Map<String, dynamic> trendsData) {
-    final Map<int, double> byDay = trendsData['byDay'];
-    final Map<int, double> byHour = trendsData['byHour'];
+  Widget _buildDebtHealthCardModern(double collected, double outstanding) {
+    double total = collected + outstanding;
+    double cPct = total > 0 ? collected / total : 0.0;
+    double oPct = total > 0 ? outstanding / total : 0.0;
 
-    return Column(
-      children: [
-        _TimeTrendChart(
-          title: "Iibka Maalmaha",
-          data: byDay,
-          isDayOfWeek: true,
-        ),
-        const SizedBox(height: 16),
-        _TimeTrendChart(
-          title: "Iibka Saacadaha",
-          data: byHour,
-          isDayOfWeek: false,
-        ),
-      ],
-    );
-  }
-
-  Widget _buildInventoryInsights(Map<String, dynamic> inventoryData) {
-    final List<ProductInsight> mostSelling = inventoryData['mostSelling'] ?? [];
-    final List<ProductInsight> leastSelling =
-        inventoryData['leastSelling'] ?? [];
-    final List<ProductInsight> lowStock = inventoryData['lowStock'] ?? [];
-
-    return Column(
-      children: [
-        _InventoryInsightCard(
-          title: "Alaabta Ugu Iibka Badan",
-          products: mostSelling,
-          valueLabel: "Iib",
-        ),
-        const SizedBox(height: 16),
-        _InventoryInsightCard(
-          title: "Alaabta Hoos u Dhacday",
-          products: lowStock,
-          valueLabel: "Hadhay",
-        ),
-        const SizedBox(height: 16),
-        _InventoryInsightCard(
-          title: "Alaabta Ugu Iibka Yar",
-          products: leastSelling,
-          valueLabel: "Iib",
-        ),
-      ],
-    );
-  }
-
-  void _navigateToDetail(AnalyticsMetric metric) {
-    if (metric.type == 'profit') return;
-
-    Navigator.push(
-        context,
-        MaterialPageRoute(
-            builder: (context) => ReportDetailScreen(
-                  title: metric.title,
-                  currency: _selectedCurrency,
-                  startDate: _startDate,
-                  endDate: _endDate,
-                  type: metric.type,
-                  firebaseService: _firebaseService,
-                )));
-  }
-
-  void _showDownloadOptions() {
-    showDialog(
-        context: context,
-        builder: (context) => SimpleDialog(
-              title: const Text("Download Report"),
-              children: [
-                SimpleDialogOption(
-                    onPressed: () {
-                      Navigator.pop(context);
-                      _downloadReport('7 Days');
-                    },
-                    child: const Text("Last 7 Days")),
-                SimpleDialogOption(
-                    onPressed: () {
-                      Navigator.pop(context);
-                      _downloadReport('Last Month');
-                    },
-                    child: const Text("Last Month")),
-                SimpleDialogOption(
-                    onPressed: () {
-                      Navigator.pop(context);
-                      _downloadReport('3 Months');
-                    },
-                    child: const Text("Last 3 Months")),
-                SimpleDialogOption(
-                    onPressed: () {
-                      Navigator.pop(context);
-                      _downloadReport('1 Year');
-                    },
-                    child: const Text("Last Year")),
-                SimpleDialogOption(
-                    onPressed: () async {
-                      Navigator.pop(context);
-                      final picked = await showDateRangePicker(
-                        context: context,
-                        firstDate:
-                            DateTime.now().subtract(const Duration(days: 365)),
-                        lastDate: DateTime.now(),
-                      );
-                      if (picked != null) {
-                        _downloadReport('Custom', customRange: picked);
-                      }
-                    },
-                    child: const Text("Custom Range")),
-              ],
-            ));
-  }
-
-  Future<void> _downloadReport(String period,
-      {DateTimeRange? customRange}) async {
-    DateTime endDate = DateTime.now();
-    DateTime startDate;
-
-    if (period == 'Custom' && customRange != null) {
-      startDate = customRange.start;
-      endDate = customRange.end;
-    } else {
-      switch (period) {
-        case '7 Days':
-          startDate = endDate.subtract(const Duration(days: 7));
-          break;
-        case 'Last Month':
-          startDate = DateTime(endDate.year, endDate.month - 1, endDate.day);
-          break;
-        case '3 Months':
-          startDate = DateTime(endDate.year, endDate.month - 3, endDate.day);
-          break;
-        case '1 Year':
-          startDate = DateTime(endDate.year - 1, endDate.month, endDate.day);
-          break;
-        default:
-          startDate = endDate.subtract(const Duration(days: 7));
-      }
-    }
-
-    final overviewData = await _firebaseService.getExecutiveOverviewData(
-        startDate, endDate, _selectedCurrency);
-    final staffData = await _firebaseService.getStaffPerformance(
-        startDate, endDate, _selectedCurrency);
-
-    final pdfBytes = await _generateReportPdf(
-        overviewData, staffData, startDate, endDate, _selectedCurrency);
-
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (context) => Scaffold(
-          appBar: AppBar(title: const Text("Report Preview")),
-          body: PdfPreview(
-            build: (format) => pdfBytes,
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: Theme.of(context).cardColor,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.grey.withOpacity(0.1)),
+      ),
+      child: Column(
+        children: [
+          Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+            Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text("Collected",
+                  style: GoogleFonts.poppins(
+                      color: Colors.green,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 12)),
+              Text(_formatNumber(collected),
+                  style: GoogleFonts.poppins(fontWeight: FontWeight.bold))
+            ]),
+            Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+              Text("Outstanding",
+                  style: GoogleFonts.poppins(
+                      color: Colors.red,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 12)),
+              Text(_formatNumber(outstanding),
+                  style: GoogleFonts.poppins(fontWeight: FontWeight.bold))
+            ]),
+          ]),
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: SizedBox(
+              height: 12,
+              child: Row(
+                children: [
+                  if (cPct > 0)
+                    Expanded(
+                        flex: (cPct * 100).toInt(),
+                        child: Container(color: Colors.green)),
+                  if (oPct > 0)
+                    Expanded(
+                        flex: (oPct * 100).toInt(),
+                        child: Container(color: Colors.red)),
+                ],
+              ),
+            ),
           ),
-        ),
+          const SizedBox(height: 8),
+          Text("Total Debt Volume: ${_formatNumber(total, isCompact: true)}",
+              style: GoogleFonts.poppins(fontSize: 11, color: Colors.grey)),
+        ],
       ),
     );
   }
 
-  Future<Uint8List> _generateReportPdf(
-      Map<String, double> overviewData,
-      List<StaffPerformance> staffData,
-      DateTime startDate,
-      DateTime endDate,
-      String currency) async {
-    final pdf = pw.Document();
-    final boldStyle = pw.TextStyle(fontWeight: pw.FontWeight.bold);
-
-    pdf.addPage(pw.MultiPage(
-        build: (context) => [
-              pw.Header(
-                  level: 0,
-                  child: pw.Text("Financial Report",
-                      style: boldStyle.copyWith(fontSize: 24))),
-              pw.Paragraph(
-                  text:
-                      "Period: ${DateFormat.yMMMd().format(startDate)} - ${DateFormat.yMMMd().format(endDate)}"),
-              pw.Paragraph(text: "Currency: $currency"),
-              pw.SizedBox(height: 20),
-              pw.Header(level: 1, text: "Executive Summary"),
-              pw.Table.fromTextArray(headers: [
-                'Metric',
-                'Value'
-              ], data: [
-                [
-                  'Total Revenue',
-                  _formatNumber(overviewData['totalRevenue'] ?? 0.0)
-                ],
-                [
-                  'Total Expenses',
-                  _formatNumber(overviewData['totalExpenses'] ?? 0.0)
-                ],
-                ['Net Profit', _formatNumber(overviewData['netProfit'] ?? 0.0)],
-                [
-                  'Outstanding Debts',
-                  _formatNumber(overviewData['outstandingDebits'] ?? 0.0)
-                ],
-              ]),
-              pw.SizedBox(height: 20),
-              pw.Header(level: 1, text: "Staff Performance"),
-              pw.Table.fromTextArray(
-                headers: [
-                  'Staff Member',
-                  'Sales Count',
-                  'Total Sales',
-                  'Average Sale'
-                ],
-                data: staffData
-                    .map((staff) => [
-                          staff.userName,
-                          staff.salesCount.toString(),
-                          _formatNumber(staff.totalSales),
-                          _formatNumber(staff.averageSale),
-                        ])
-                    .toList(),
-              ),
-            ]));
-
-    return pdf.save();
-  }
-}
-
-// --- Reusable UI Components ---
-
-class _SectionHeader extends StatelessWidget {
-  final String title;
-  const _SectionHeader({required this.title});
-  @override
-  Widget build(BuildContext context) {
-    return Text(title,
-        style: GoogleFonts.poppins(
-            fontSize: 20,
-            fontWeight: FontWeight.w600,
-            color: Theme.of(context).textTheme.bodyLarge?.color));
-  }
-}
-
-class _AnalyticsMetricCard extends StatelessWidget {
-  final AnalyticsMetric metric;
-  final VoidCallback onTap;
-  const _AnalyticsMetricCard({required this.metric, required this.onTap});
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildSlowMovingTile(List items) {
     return InkWell(
-      onTap: onTap,
+      onTap: () {
+        showModalBottomSheet(
+          context: context,
+          shape: const RoundedRectangleBorder(
+              borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+          builder: (ctx) => Container(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text("Slow Moving Items (Lowest 10)",
+                    style: GoogleFonts.poppins(
+                        fontSize: 18, fontWeight: FontWeight.bold)),
+                const Divider(),
+                Expanded(
+                  child: items.isEmpty
+                      ? const Center(child: Text("No slow items found."))
+                      : ListView.separated(
+                          itemCount: items.take(10).length,
+                          separatorBuilder: (_, __) => const Divider(),
+                          itemBuilder: (c, i) {
+                            final item = items[i];
+                            final sold = SafeParser.numVal(item['unitsSold'] ??
+                                item['sold'] ??
+                                item['count']);
+
+                            return ListTile(
+                              title: Text(SafeParser.str(item['name']),
+                                  style: GoogleFonts.poppins(
+                                      fontWeight: FontWeight.bold)),
+                              trailing: Text("${sold.toInt()} Sold",
+                                  style:
+                                      GoogleFonts.poppins(color: Colors.red)),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
       child: Container(
         padding: const EdgeInsets.all(16),
         decoration: BoxDecoration(
-            color: Theme.of(context).cardColor,
-            borderRadius: BorderRadius.circular(20),
-            boxShadow: [
-              BoxShadow(color: Colors.black.withOpacity(0.05), blurRadius: 10)
-            ]),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          color: Colors.blueGrey.withOpacity(0.1),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.blueGrey.withOpacity(0.2)),
+        ),
+        child: Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(metric.title,
-                    style: GoogleFonts.poppins(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                        color: Theme.of(context).textTheme.bodySmall?.color),
-                    overflow: TextOverflow.ellipsis),
-                Icon(metric.icon, color: metric.color, size: 24),
+                const Icon(Ionicons.hourglass_outline, color: Colors.blueGrey),
+                const SizedBox(width: 12),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text("Slow Moving Items",
+                        style: GoogleFonts.poppins(
+                            fontWeight: FontWeight.w600, fontSize: 14)),
+                    Text("${items.length} items found",
+                        style: GoogleFonts.poppins(
+                            fontSize: 12, color: Colors.grey)),
+                  ],
+                ),
               ],
             ),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(metric.value,
-                    style: GoogleFonts.poppins(
-                        fontSize: 22, fontWeight: FontWeight.bold)),
-                if (metric.change.isNotEmpty)
-                  Text(metric.change,
-                      style: GoogleFonts.poppins(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: metric.isGrowth ? Colors.green : Colors.red)),
-              ],
-            ),
+            const Icon(Ionicons.chevron_forward, color: Colors.grey),
           ],
         ),
       ),
     );
   }
-}
 
-class _PerformanceChartWidget extends StatelessWidget {
-  final Map<int, double> data;
-  final Function(double, {bool isCompact}) formatNumber;
+  Widget _buildExecutiveOverview(
+      double revenue, double expenses, double profit, double debt) {
+    return GridView.count(
+      crossAxisCount: 2,
+      crossAxisSpacing: 16,
+      mainAxisSpacing: 16,
+      childAspectRatio: 1.35,
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      children: [
+        _MetricCard("Dakhliga", _formatNumber(revenue, isCompact: true),
+            Ionicons.arrow_up_circle, Colors.green),
+        _MetricCard("Kharashka", _formatNumber(expenses, isCompact: true),
+            Ionicons.arrow_down_circle, Colors.red),
+        _MetricCard("Faa'iidada", _formatNumber(profit, isCompact: true),
+            Ionicons.wallet, profit >= 0 ? _primaryBlue : Colors.orange),
+        _MetricCard("Deymaha", _formatNumber(debt, isCompact: true),
+            Ionicons.alert_circle, Colors.purple),
+      ],
+    );
+  }
 
-  const _PerformanceChartWidget(
-      {required this.data, required this.formatNumber});
+  Widget _MetricCard(String title, String value, IconData icon, Color color) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+          color: Theme.of(context).cardColor,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: Colors.grey.withOpacity(0.1)),
+          boxShadow: [
+            BoxShadow(
+                color: color.withOpacity(0.08),
+                blurRadius: 15,
+                offset: const Offset(0, 5))
+          ]),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+                color: color.withOpacity(0.1),
+                borderRadius: BorderRadius.circular(12)),
+            child: Icon(icon, color: color, size: 20),
+          ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(value,
+                  style: GoogleFonts.poppins(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                      color: Theme.of(context).textTheme.bodyLarge?.color)),
+              Text(title,
+                  style: GoogleFonts.poppins(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: Colors.grey)),
+            ],
+          )
+        ],
+      ),
+    );
+  }
 
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      elevation: 4,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: SizedBox(
-          height: 250,
-          child: LineChart(
-            LineChartData(
-              gridData: FlGridData(
-                  show: true,
-                  drawVerticalLine: false,
-                  getDrawingHorizontalLine: (value) => FlLine(
-                      color: Colors.grey.withOpacity(0.2), strokeWidth: 1)),
-              titlesData: FlTitlesData(
-                bottomTitles: AxisTitles(
-                    sideTitles: SideTitles(
-                        showTitles: true,
-                        getTitlesWidget: _bottomTitles,
-                        reservedSize: 30)),
-                leftTitles: AxisTitles(
-                    sideTitles: SideTitles(
-                        showTitles: true,
-                        getTitlesWidget: _leftTitles,
-                        reservedSize: 60)),
-                topTitles:
-                    AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                rightTitles:
-                    AxisTitles(sideTitles: SideTitles(showTitles: false)),
+  Widget _RevenueExpensePieCard(
+      {required double totalRevenue, required double totalExpenses}) {
+    final total = totalRevenue + totalExpenses;
+    return Container(
+      padding: const EdgeInsets.all(24),
+      decoration: BoxDecoration(
+          color: Theme.of(context).cardColor,
+          borderRadius: BorderRadius.circular(24),
+          boxShadow: [
+            BoxShadow(
+                color: Colors.black.withOpacity(0.04),
+                blurRadius: 20,
+                offset: const Offset(0, 4))
+          ]),
+      child: Row(
+        children: [
+          Expanded(
+            flex: 1,
+            child: SizedBox(
+              height: 140,
+              child: PieChart(
+                PieChartData(
+                  sections: [
+                    PieChartSectionData(
+                        value: totalRevenue,
+                        color: Colors.green,
+                        radius: 45,
+                        showTitle: false),
+                    PieChartSectionData(
+                        value: totalExpenses,
+                        color: Colors.red,
+                        radius: 45,
+                        showTitle: false),
+                  ],
+                  centerSpaceRadius: 35,
+                  sectionsSpace: 4,
+                ),
               ),
-              borderData: FlBorderData(show: false),
-              lineBarsData: [
-                _makeLineData(Colors.blue, data),
+            ),
+          ),
+          const SizedBox(width: 20),
+          Expanded(
+            flex: 1,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _LegendItem(Colors.green, "Dakhli",
+                    "${(total > 0 ? (totalRevenue / total * 100) : 0).toStringAsFixed(0)}%"),
+                const SizedBox(height: 16),
+                _LegendItem(Colors.red, "Kharash",
+                    "${(total > 0 ? (totalExpenses / total * 100) : 0).toStringAsFixed(0)}%"),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _LegendItem(Color color, String title, String pct) {
+    return Row(
+      children: [
+        Container(
+            width: 4,
+            height: 40,
+            decoration: BoxDecoration(
+                color: color, borderRadius: BorderRadius.circular(2))),
+        const SizedBox(width: 12),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title,
+                style: GoogleFonts.poppins(
+                    fontSize: 12,
+                    color: Colors.grey,
+                    fontWeight: FontWeight.w500)),
+            Text(pct,
+                style: GoogleFonts.poppins(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: Theme.of(context).textTheme.bodyLarge?.color)),
+          ],
+        )
+      ],
+    );
+  }
+
+  Widget _ModernChartCard({required List<dynamic> data, required Color color}) {
+    final List<FlSpot> spots = [];
+    if (data.isNotEmpty) {
+      for (int i = 0; i < data.length; i++) {
+        final val = SafeParser.numVal(
+            data[i]['amount'] ?? data[i]['total'] ?? data[i]['value']);
+        spots.add(FlSpot(i.toDouble(), val));
+      }
+    }
+
+    return Container(
+      height: 220,
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: Theme.of(context).cardColor,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: Colors.grey.withOpacity(0.05)),
+        boxShadow: [
+          BoxShadow(
+              color: Colors.black.withOpacity(0.04),
+              blurRadius: 15,
+              offset: const Offset(0, 6))
+        ],
+      ),
+      child: spots.isEmpty
+          ? Center(
+              child: Text("Xog kuma filna shaxdan",
+                  style: GoogleFonts.poppins(color: Colors.grey)))
+          : LineChart(
+              LineChartData(
+                gridData: FlGridData(show: false),
+                titlesData: FlTitlesData(show: false),
+                borderData: FlBorderData(show: false),
+                lineTouchData: LineTouchData(
+                  touchTooltipData: LineTouchTooltipData(
+                    getTooltipItems: (touchedSpots) {
+                      return touchedSpots.map((spot) {
+                        return LineTooltipItem(_formatNumber(spot.y),
+                            const TextStyle(color: Colors.white));
+                      }).toList();
+                    },
+                    tooltipRoundedRadius: 8,
+                    tooltipPadding: const EdgeInsets.all(8),
+                  ),
+                ),
+                lineBarsData: [
+                  LineChartBarData(
+                    spots: spots,
+                    isCurved: true,
+                    color: color,
+                    barWidth: 4,
+                    isStrokeCapRound: true,
+                    dotData: FlDotData(show: false),
+                    belowBarData: BarAreaData(
+                      show: true,
+                      gradient: LinearGradient(
+                        colors: [
+                          color.withOpacity(0.2),
+                          color.withOpacity(0.0)
+                        ],
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+    );
+  }
+
+  Widget _buildZakatCalculator(
+      double revenue, double profit, double stockValue, double outstanding) {
+    double totalWealth = (profit > 0 ? profit : 0) +
+        stockValue +
+        (outstanding * 0.5); // Conservative
+    double zakat = totalWealth * 0.025;
+
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: Colors.teal.shade50,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: Colors.teal.withOpacity(0.2)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+                color: Colors.teal.withOpacity(0.1), shape: BoxShape.circle),
+            child:
+                const Icon(Ionicons.calculator, color: Colors.teal, size: 28),
+          ),
+          const SizedBox(width: 20),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text("Qiyaasta Zakada (2.5%)",
+                    style: GoogleFonts.poppins(
+                        fontSize: 13,
+                        color: Colors.teal.shade900,
+                        fontWeight: FontWeight.w500)),
+                Text(_formatNumber(zakat),
+                    style: GoogleFonts.poppins(
+                        fontSize: 24,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.teal.shade800)),
+              ],
+            ),
+          )
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPaymentMethodsList(List<dynamic> methods) {
+    if (methods.isEmpty) return _emptyState("No Data");
+    return Column(
+      children: methods.take(10).map((m) {
+        final val = SafeParser.numVal(m['value']);
+        return Container(
+          margin: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: Theme.of(context).cardColor,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: Colors.grey.withOpacity(0.1)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.grey.withOpacity(0.1),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(Ionicons.card, size: 18),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Text(SafeParser.str(m['name']),
+                    style: GoogleFonts.poppins(
+                        fontWeight: FontWeight.w600, fontSize: 15)),
+              ),
+              Text(_formatNumber(val),
+                  style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
+            ],
+          ),
+        );
+      }).toList(),
+    );
+  }
+
+  Widget _buildModernStaffList(List<dynamic> staffList,
+      {required bool isIncome}) {
+    if (staffList.isEmpty) return _emptyState("Lama helin xog shaqaale.");
+    return Column(
+      children: staffList.take(10).toList().asMap().entries.map((entry) {
+        final index = entry.key;
+        final staff = entry.value;
+        return Container(
+          margin: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: Theme.of(context).cardColor,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: Colors.grey.withOpacity(0.1)),
+          ),
+          child: Row(
+            children: [
+              CircleAvatar(
+                radius: 18,
+                backgroundColor: isIncome
+                    ? Colors.green.withOpacity(0.1)
+                    : Colors.red.withOpacity(0.1),
+                child: Text("${index + 1}",
+                    style: TextStyle(
+                        color: isIncome ? Colors.green : Colors.red,
+                        fontWeight: FontWeight.bold)),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(SafeParser.str(staff['name']),
+                        style: GoogleFonts.poppins(
+                            fontWeight: FontWeight.bold, fontSize: 15)),
+                  ],
+                ),
+              ),
+              Text(_formatNumber(SafeParser.numVal(staff['total'])),
+                  style: GoogleFonts.poppins(
+                      fontWeight: FontWeight.bold, fontSize: 15)),
+            ],
+          ),
+        );
+      }).toList(),
+    );
+  }
+
+  Widget _buildTopCustomersList(List<dynamic> customers) {
+    if (customers.isEmpty) return _emptyState("No Data");
+    return SizedBox(
+      height: 140,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: customers.take(10).length,
+        separatorBuilder: (_, __) => const SizedBox(width: 12),
+        itemBuilder: (c, i) => GestureDetector(
+          onTap: () =>
+              _showCustomerPreview(context, customers[i]), // Triggers popup
+          child: Container(
+            width: 110,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+                color: Theme.of(context).cardColor,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: Colors.grey.withOpacity(0.1))),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                CircleAvatar(
+                  radius: 20,
+                  backgroundColor: _primaryBlue.withOpacity(0.1),
+                  child: Text(SafeParser.str(customers[i]['name'])[0],
+                      style: TextStyle(
+                          color: _primaryBlue, fontWeight: FontWeight.bold)),
+                ),
+                const SizedBox(height: 8),
+                Text(SafeParser.str(customers[i]['name']),
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: GoogleFonts.poppins(
+                        fontSize: 12, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 4),
+                Text(
+                    _formatNumber(SafeParser.numVal(customers[i]['total']),
+                        isCompact: true),
+                    style: GoogleFonts.poppins(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.green)),
               ],
             ),
           ),
@@ -1098,313 +1787,340 @@ class _PerformanceChartWidget extends StatelessWidget {
     );
   }
 
-  LineChartBarData _makeLineData(Color color, Map<int, double> data) {
-    final spots =
-        data.entries.map((e) => FlSpot(e.key.toDouble(), e.value)).toList();
-    return LineChartBarData(
-      spots: spots,
-      isCurved: true,
-      gradient: LinearGradient(colors: [color.withOpacity(0.8), color]),
-      barWidth: 3,
-      dotData: FlDotData(show: false),
-      belowBarData: BarAreaData(
-          show: true,
-          gradient: LinearGradient(
-              colors: [color.withOpacity(0.2), color.withOpacity(0)],
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter)),
+  Widget _buildTopSuppliersList(List<dynamic> suppliers) {
+    if (suppliers.isEmpty) return _emptyState("No Suppliers");
+    return Column(
+      children: suppliers.take(5).map((s) {
+        return ListTile(
+          leading: const Icon(Ionicons.cube),
+          title: Text(SafeParser.str(s['name'])),
+          trailing: Text(_formatNumber(SafeParser.numVal(s['total'])),
+              style: const TextStyle(fontWeight: FontWeight.bold)),
+        );
+      }).toList(),
     );
   }
 
-  Widget _bottomTitles(double value, TitleMeta meta) {
-    final months = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'May',
-      'Jun',
-      'Jul',
-      'Aug',
-      'Sep',
-      'Oct',
-      'Nov',
-      'Dec'
-    ];
-    final monthIndex = value.toInt() - 1;
-    if (monthIndex < 0 || monthIndex >= months.length) return const SizedBox();
-    return SideTitleWidget(
-        axisSide: meta.axisSide,
-        space: 8,
-        child:
-            Text(months[monthIndex], style: GoogleFonts.poppins(fontSize: 10)));
-  }
+  // --- FIXED: Debts Unknown Issue ---
+  Widget _buildTopDebtorsList(List<dynamic> debtors) {
+    if (debtors.isEmpty) return _emptyState("No Debtors");
+    return Column(
+      children: debtors.take(10).map((d) {
+        // 🔥 FIX: Prioritize names in SafeParser
+        final name = SafeParser.str(d);
+        final amount = SafeParser.numVal(
+            d['totalOwed'] ?? d['amountDue'] ?? d['total'] ?? d['value']);
 
-  Widget _leftTitles(double value, TitleMeta meta) {
-    return Text(formatNumber(value, isCompact: true),
-        style: GoogleFonts.poppins(fontSize: 10));
-  }
-}
-
-class _RevenueExpensePieCard extends StatelessWidget {
-  final Map<String, double> overviewData;
-  final Function(double, {bool isCompact}) formatNumber;
-
-  const _RevenueExpensePieCard(
-      {required this.overviewData, required this.formatNumber});
-
-  @override
-  Widget build(BuildContext context) {
-    final totalRevenue = overviewData['totalRevenue'] ?? 0;
-    final totalExpenses = overviewData['totalExpenses'] ?? 0;
-    final total = totalRevenue + totalExpenses;
-
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text("Dakhliga vs Kharashka",
-                style: GoogleFonts.poppins(
-                    fontSize: 18, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  flex: 2,
-                  child: SizedBox(
-                    height: 150,
-                    child: PieChart(
-                      PieChartData(
-                        sections: [
-                          PieChartSectionData(
-                            value: totalRevenue,
-                            title:
-                                '${(total > 0 ? (totalRevenue / total * 100) : 0).toStringAsFixed(0)}%',
-                            color: Colors.green,
-                            radius: 50,
-                            titleStyle: GoogleFonts.poppins(
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white),
-                          ),
-                          PieChartSectionData(
-                            value: totalExpenses,
-                            title:
-                                '${(total > 0 ? (totalExpenses / total * 100) : 0).toStringAsFixed(0)}%',
-                            color: Colors.red,
-                            radius: 50,
-                            titleStyle: GoogleFonts.poppins(
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white),
-                          ),
-                        ],
-                        sectionsSpace: 2,
-                        centerSpaceRadius: 40,
-                      ),
-                    ),
-                  ),
-                ),
-                Expanded(
-                  flex: 1,
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _buildLegendItem(Colors.green, "Dakhli"),
-                      const SizedBox(height: 8),
-                      _buildLegendItem(Colors.red, "Kharash"),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
+        return Container(
+          margin: const EdgeInsets.only(bottom: 8),
+          child: ListTile(
+            tileColor: Colors.red.withOpacity(0.05),
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            title:
+                Text(name, style: const TextStyle(fontWeight: FontWeight.bold)),
+            trailing: Text(_formatNumber(amount),
+                style: const TextStyle(
+                    color: Colors.red, fontWeight: FontWeight.bold)),
+          ),
+        );
+      }).toList(),
     );
   }
 
-  Widget _buildLegendItem(Color color, String text) {
-    return Row(
-      children: [
-        Container(width: 16, height: 16, color: color),
-        const SizedBox(width: 8),
-        Text(text, style: GoogleFonts.poppins()),
-      ],
-    );
-  }
-}
-
-class _TimeTrendChart extends StatelessWidget {
-  final String title;
-  final Map<int, double> data;
-  final bool isDayOfWeek;
-
-  const _TimeTrendChart(
-      {required this.title, required this.data, required this.isDayOfWeek});
-
-  @override
-  Widget build(BuildContext context) {
-    final barGroups = data.entries.map((entry) {
-      return BarChartGroupData(
-        x: entry.key,
-        barRods: [BarChartRodData(toY: entry.value, color: Colors.teal)],
-      );
-    }).toList();
-
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(title,
-                style: GoogleFonts.poppins(
-                    fontSize: 18, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 16),
-            SizedBox(
-              height: 150,
-              child: BarChart(
-                BarChartData(
-                  barGroups: barGroups,
-                  titlesData: FlTitlesData(
-                    bottomTitles: AxisTitles(
-                        sideTitles: SideTitles(
-                            showTitles: true,
-                            getTitlesWidget: _getBottomTitles)),
-                    leftTitles:
-                        AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                    topTitles:
-                        AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                    rightTitles:
-                        AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
+  Widget _buildFinanceSummaryCard(double r, double e, double p) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+          color: Theme.of(context).cardColor,
+          border: Border.all(color: Colors.grey.withOpacity(0.2)),
+          borderRadius: BorderRadius.circular(20),
+          boxShadow: [
+            BoxShadow(
+                color: Colors.black.withOpacity(0.03),
+                blurRadius: 10,
+                offset: const Offset(0, 4))
+          ]),
+      child: Column(children: [
+        _financeRow("Dakhliga Guud (Revenue)", r, Colors.green),
+        Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Divider(color: Colors.grey.withOpacity(0.1))),
+        _financeRow("Kharashka Guud (Expenses)", e, Colors.red),
+        Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Divider(color: Colors.grey.withOpacity(0.1))),
+        _financeRow("Faa'iidada (Net Profit)", p, _primaryBlue, isBold: true),
+      ]),
     );
   }
 
-  Widget _getBottomTitles(double value, TitleMeta meta) {
-    String text;
-    if (isDayOfWeek) {
-      const days = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
-      text = days[value.toInt() - 1];
-    } else {
-      text = value.toInt().toString();
+  Widget _financeRow(String t, double v, Color c, {bool isBold = false}) {
+    return Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+      Text(t,
+          style: GoogleFonts.poppins(
+              fontSize: 14,
+              fontWeight: isBold ? FontWeight.w600 : FontWeight.normal)),
+      Text(_formatNumber(v),
+          style: GoogleFonts.poppins(
+              fontSize: 16,
+              color: c,
+              fontWeight: isBold ? FontWeight.bold : FontWeight.w600))
+    ]);
+  }
+
+  Widget _buildExpenseBreakdownList(List<dynamic> exps) {
+    if (exps.isEmpty) return _emptyState("No Expenses");
+    return Column(
+      children: exps.take(10).map((e) {
+        return Container(
+          margin: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+              color: Theme.of(context).cardColor,
+              borderRadius: BorderRadius.circular(16)),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(SafeParser.str(e['name']),
+                  style: GoogleFonts.poppins(fontWeight: FontWeight.w500)),
+              Text(_formatNumber(SafeParser.numVal(e['value'])),
+                  style: GoogleFonts.poppins(
+                      fontWeight: FontWeight.bold, color: Colors.red)),
+            ],
+          ),
+        );
+      }).toList(),
+    );
+  }
+
+  Widget _buildInventoryValuationCard(List<dynamic> vals) {
+    double total = 0;
+    for (var v in vals) {
+      total += SafeParser.numVal(v['value']);
     }
-    return SideTitleWidget(axisSide: meta.axisSide, child: Text(text));
+    return Container(
+      padding: const EdgeInsets.all(24),
+      width: double.infinity,
+      decoration: BoxDecoration(
+          color: const Color(0xFF1E293B),
+          borderRadius: BorderRadius.circular(20),
+          boxShadow: [
+            BoxShadow(
+                color: Colors.black.withOpacity(0.2),
+                blurRadius: 15,
+                offset: const Offset(0, 8))
+          ]),
+      child: Column(
+        children: [
+          const Icon(Ionicons.wallet_outline, color: Colors.white, size: 32),
+          const SizedBox(height: 12),
+          Text("Total Stock Value",
+              style: GoogleFonts.poppins(color: Colors.white70, fontSize: 14)),
+          const SizedBox(height: 4),
+          Text(_formatNumber(total),
+              style: GoogleFonts.poppins(
+                  color: Colors.white,
+                  fontSize: 28,
+                  fontWeight: FontWeight.bold)),
+        ],
+      ),
+    );
   }
-}
 
-class _InventoryInsightCard extends StatelessWidget {
-  final String title;
-  final List<ProductInsight> products;
-  final String valueLabel;
+  // --- FIXED: Stock Value By Category ($0.00 Fix) ---
+  Widget _buildCategoryStockValueList(List<dynamic> cats) {
+    if (cats.isEmpty) return _emptyState("No Data");
+    return Column(
+      children: cats.take(10).map((c) {
+        // 🔥 FIX: Aggressive key search for value
+        double val = SafeParser.numVal(c['stockValue']);
+        if (val == 0) val = SafeParser.numVal(c['totalValue']);
+        if (val == 0) val = SafeParser.numVal(c['value']);
+        if (val == 0) val = SafeParser.numVal(c['amount']);
 
-  const _InventoryInsightCard(
-      {required this.title, required this.products, required this.valueLabel});
+        return ListTile(
+          title: Text(SafeParser.str(c['name'])),
+          trailing: Text(_formatNumber(val)),
+        );
+      }).toList(),
+    );
+  }
 
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(title,
+  Widget _buildAvgCustomerSpend(double rev, int count) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+          gradient: LinearGradient(
+              colors: [Colors.purple.shade50, Colors.white],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: Colors.purple.withOpacity(0.1))),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Row(children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                  color: Colors.purple.withOpacity(0.1),
+                  shape: BoxShape.circle),
+              child: const Icon(Ionicons.basket, color: Colors.purple),
+            ),
+            const SizedBox(width: 16),
+            Text("Avg. Basket Size",
                 style: GoogleFonts.poppins(
-                    fontSize: 18, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 12),
-            if (products.isEmpty)
-              const Center(
-                  child: Padding(
-                      padding: EdgeInsets.symmetric(vertical: 16.0),
-                      child: Text("Xog looma helin.")))
-            else
-              ...products.map((p) => ListTile(
-                    title: Text(p.name,
-                        style:
-                            GoogleFonts.poppins(fontWeight: FontWeight.w600)),
-                    trailing: Text('${p.value.toInt()} $valueLabel',
-                        style:
-                            GoogleFonts.poppins(fontWeight: FontWeight.bold)),
-                  )),
-          ],
-        ),
+                    fontWeight: FontWeight.w600, color: Colors.purple)),
+          ]),
+          Text(_formatNumber(count > 0 ? rev / count : 0),
+              style: GoogleFonts.poppins(
+                  fontWeight: FontWeight.bold, fontSize: 18))
+        ],
       ),
     );
   }
-}
 
-// --- Detail Screen ---
-class ReportDetailScreen extends StatelessWidget {
-  final String title;
-  final String currency;
-  final DateTime startDate;
-  final DateTime endDate;
-  final String type;
-  final AnalyticsFirebaseService firebaseService;
+  Widget _buildProfitMarginCard(double margin) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+          color: Colors.blue.withOpacity(0.1),
+          borderRadius: BorderRadius.circular(16)),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text("Net Profit Margin",
+              style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+          Text("${margin.toStringAsFixed(2)}%",
+              style: GoogleFonts.poppins(
+                  fontWeight: FontWeight.bold, fontSize: 20)),
+        ],
+      ),
+    );
+  }
 
-  const ReportDetailScreen({
-    super.key,
-    required this.title,
-    required this.currency,
-    required this.startDate,
-    required this.endDate,
-    required this.type,
-    required this.firebaseService,
-  });
+  Widget _buildSimpleStatCard(
+      String title, String value, IconData icon, Color color) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+          color: Theme.of(context).cardColor,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: color.withOpacity(0.2))),
+      child: Row(
+        children: [
+          Icon(icon, color: color, size: 28),
+          const SizedBox(width: 16),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title, style: TextStyle(color: Colors.grey)),
+              Text(value,
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            ],
+          )
+        ],
+      ),
+    );
+  }
 
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text(title)),
-      body: FutureBuilder<List<TransactionDetail>>(
-        future: firebaseService.getDetailedTransactions(
-            type, startDate, endDate, currency),
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator());
+  Widget _buildSmartInsights(
+      double profit, double rev, double exp, int lowStock, int slow) {
+    List<Widget> tips = [];
+    if (profit < 0) {
+      tips.add(_insightTile(
+          "Warning: Loss", "You are spending more than you earn.", Colors.red));
+    } else {
+      tips.add(_insightTile("Good Health",
+          "Your business is profitable this period.", Colors.green));
+    }
+    if (lowStock > 0) {
+      tips.add(_insightTile("Restock Needed",
+          "$lowStock items are running low on stock.", Colors.orange));
+    }
+    if (slow > 0) {
+      tips.add(_insightTile("Slow Moving",
+          "$slow items haven't sold in a while.", Colors.blueGrey));
+    }
+    if (tips.isEmpty) {
+      tips.add(_insightTile(
+          "All Good", "Everything looks normal for this period.", Colors.blue));
+    }
+    return Column(children: tips);
+  }
+
+  Widget _insightTile(String t, String s, Color c) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(16),
+          color: c.withOpacity(0.08),
+          border: Border.all(color: c.withOpacity(0.2))),
+      child: Row(children: [
+        Icon(Ionicons.bulb, color: c, size: 24),
+        const SizedBox(width: 16),
+        Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(t,
+              style: GoogleFonts.poppins(
+                  fontWeight: FontWeight.bold, color: Colors.black87)),
+          Text(s,
+              style: GoogleFonts.poppins(fontSize: 13, color: Colors.black54))
+        ]))
+      ]),
+    );
+  }
+
+  Widget _buildWebLinkButton() {
+    return SizedBox(
+      width: double.infinity,
+      child: ElevatedButton.icon(
+        onPressed: () async {
+          final url = Uri.parse("https://hantikaab.hiigsitech.com/login");
+          if (await canLaunchUrl(url)) {
+            await launchUrl(url, mode: LaunchMode.externalApplication);
           }
-          if (snapshot.hasError) {
-            return Center(child: Text("Error: ${snapshot.error}"));
-          }
-          if (!snapshot.hasData || snapshot.data!.isEmpty) {
-            return const Center(child: Text("No transactions found."));
-          }
-
-          final transactions = snapshot.data!;
-          return ListView.builder(
-            itemCount: transactions.length,
-            itemBuilder: (context, index) {
-              final tx = transactions[index];
-              return ListTile(
-                title: Text(tx.description),
-                subtitle: Text(
-                    DateFormat.yMMMd().add_jm().format(tx.timestamp.toDate())),
-                trailing: Text(
-                  NumberFormat.currency(
-                          symbol: currency == 'USD' ? '\$' : '$currency ')
-                      .format(tx.amount),
-                  style: GoogleFonts.poppins(fontWeight: FontWeight.bold),
-                ),
-              );
-            },
-          );
         },
+        icon: const Icon(Ionicons.globe_outline),
+        label: const Text("Go to Web Portal"),
+        style: ElevatedButton.styleFrom(
+            padding: const EdgeInsets.symmetric(vertical: 16)),
       ),
     );
   }
+
+  Widget _emptyState(String msg) => Center(
+      child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Text(msg,
+              style: GoogleFonts.poppins(color: Colors.grey, fontSize: 13))));
+
+  Widget _SectionHeader({required String title}) => Text(title,
+      style: GoogleFonts.poppins(fontSize: 18, fontWeight: FontWeight.bold));
+
+  Widget _buildCompleteSkeleton() {
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        _skelRow(),
+        const SizedBox(height: 30),
+        const Skeleton(height: 120, borderRadius: 20),
+        const SizedBox(height: 30),
+        const Skeleton(height: 220, borderRadius: 20),
+        const SizedBox(height: 30),
+        _skelRow(),
+        const SizedBox(height: 20),
+        const Skeleton(height: 150, borderRadius: 16),
+      ]),
+    );
+  }
+
+  Widget _skelRow() => Row(children: const [
+        Expanded(child: Skeleton(height: 40, borderRadius: 20)),
+        SizedBox(width: 16),
+        Expanded(child: Skeleton(height: 40, borderRadius: 20))
+      ]);
 }

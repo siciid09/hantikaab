@@ -10,7 +10,6 @@ import 'package:hantikaab/app/screens/settings.dart';
 // =========================================================================
 
 /// A standardized card with a title and consistent padding.
-/// Can accept a simple String for `title` or a custom Widget for `titleWidget`.
 class SectionCard extends StatelessWidget {
   final String? title;
   final Widget? titleWidget;
@@ -74,6 +73,9 @@ class AppTextField extends StatelessWidget {
   final List<TextInputFormatter>? inputFormatters;
   final String? Function(String?)? validator;
   final Widget? prefix;
+  // --- ADDED THESE TWO PARAMETERS ---
+  final bool readOnly;
+  final VoidCallback? onTap;
 
   const AppTextField({
     super.key,
@@ -87,6 +89,9 @@ class AppTextField extends StatelessWidget {
     this.inputFormatters,
     this.validator,
     this.prefix,
+    // --- ADDED HERE WITH DEFAULTS ---
+    this.readOnly = false,
+    this.onTap,
   });
 
   @override
@@ -96,6 +101,9 @@ class AppTextField extends StatelessWidget {
       keyboardType: keyboardType,
       maxLines: maxLines,
       inputFormatters: inputFormatters,
+      // --- PASSED TO WIDGET ---
+      readOnly: readOnly,
+      onTap: onTap,
       style: GoogleFonts.poppins(),
       decoration: InputDecoration(
         labelText: label,

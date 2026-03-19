@@ -1,10 +1,27 @@
-// lib/models/appmodel.dart
+// lib/app/models/appmodel.dart
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
+// Helper to safely parse Timestamps from API strings or Firebase Timestamps
+Timestamp _timestampFromJson(dynamic json) {
+  if (json is Timestamp) {
+    return json;
+  }
+  if (json is String) {
+    try {
+      return Timestamp.fromDate(DateTime.parse(json));
+    } catch (e) {
+      return Timestamp.now();
+    }
+  }
+  if (json is Map && json.containsKey('_seconds')) {
+    return Timestamp(json['_seconds'], json['_nanoseconds'] ?? 0);
+  }
+  return Timestamp.now();
+}
+
 // =========================================================================
 // == CORE BUSINESS MODELS
-// These are the main data structures representing items in your database.
 // =========================================================================
 
 /// Represents a product in the inventory.
@@ -16,10 +33,18 @@ class Product {
   final String? imageUrl;
   final String? category;
   final int quantity;
-  final double salePriceUsd;
+  final List<ProductOption> options; // <--- ADDED VARIANTS
+  // --- Added Warehouse Field ---
+  final String? warehouseName;
+  final Timestamp? expiryDate; // <--- ADDED EXPIRY DATE
+
+  final Map<String, dynamic> salePrices;
+  final Map<String, dynamic> costPrices;
+  final double? salePriceUsd;
   final double? salePriceSlsh;
   final double? costPriceUsd;
   final double? costPriceSlsh;
+
   final int? lowStockThreshold;
   final Timestamp createdAt;
   final Timestamp? updatedAt;
@@ -32,231 +57,212 @@ class Product {
     this.imageUrl,
     this.category,
     required this.quantity,
-    required this.salePriceUsd,
+    this.warehouseName, // <--- Added to Constructor
+    this.expiryDate, // <--- ADDED TO CONSTRUCTOR
+    this.salePrices = const {},
+    this.costPrices = const {},
+    this.salePriceUsd,
     this.salePriceSlsh,
     this.costPriceUsd,
     this.costPriceSlsh,
     this.lowStockThreshold,
+    this.options = const [], // <--- ADDED
     required this.createdAt,
     this.updatedAt,
   });
 
   factory Product.fromFirestore(DocumentSnapshot doc) {
-    Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
+    final data = doc.data() as Map<String, dynamic>;
+    return Product.fromJson(data, id: doc.id);
+  }
+
+  factory Product.fromJson(Map<String, dynamic> json, {String? id}) {
     return Product(
-      id: doc.id,
-      storeId: data['storeId'] ?? '',
-      name: data['name'] ?? 'Unnamed Product',
-      description: data['description'],
-      imageUrl: data['imageUrl'],
-      category: data['category'],
-      quantity: (data['quantity'] as num?)?.toInt() ?? 0,
-      salePriceUsd: (data['salePriceUsd'] as num?)?.toDouble() ?? 0.0,
-      salePriceSlsh: (data['salePriceSlsh'] as num?)?.toDouble(),
-      costPriceUsd: (data['costPriceUsd'] as num?)?.toDouble(),
-      costPriceSlsh: (data['costPriceSlsh'] as num?)?.toDouble(),
-      lowStockThreshold: (data['lowStockThreshold'] as num?)?.toInt() ?? 5,
-      createdAt: data['createdAt'] ?? Timestamp.now(),
-      updatedAt: data['updatedAt'],
+      id: id ?? json['id'],
+      storeId: json['storeId'] ?? '',
+      name: json['name'] ?? 'No Name',
+      description: json['description'],
+      imageUrl: json['imageUrl'],
+      category: json['category'],
+      quantity: (json['quantity'] as num?)?.toInt() ?? 0,
+      warehouseName: json['warehouseName'], // <--- Added mapping
+
+      // [ADDED THIS BLOCK]
+      expiryDate: json['expiryDate'] != null
+          ? _timestampFromJson(json['expiryDate'])
+          : null,
+
+      salePrices: json['salePrices'] as Map<String, dynamic>? ?? {},
+      costPrices: json['costPrices'] as Map<String, dynamic>? ?? {},
+      salePriceUsd: (json['salePriceUsd'] as num?)?.toDouble(),
+      salePriceSlsh: (json['salePriceSlsh'] as num?)?.toDouble(),
+      costPriceUsd: (json['costPriceUsd'] as num?)?.toDouble(),
+      costPriceSlsh: (json['costPriceSlsh'] as num?)?.toDouble(),
+      lowStockThreshold: (json['lowStockThreshold'] as num?)?.toInt(),
+      createdAt: _timestampFromJson(json['createdAt']),
+      updatedAt: json['updatedAt'] != null
+          ? _timestampFromJson(json['updatedAt'])
+          : null,
     );
   }
 }
 
-/// Represents a single, unified sales transaction.
-class Sale {
-  String saleId; // Mutable to be set by FirestoreService after doc creation
-  final String storeId;
-  final String productName;
-  final double quantity;
-  final double pricePerUnit;
-  final String currency;
-  final List<Map<String, dynamic>> paymentDetails;
-  final String? customerName;
-  final String? customerPhone;
-  final String
-      paymentType; // 'dhamaan' (full), 'badh' (partial), 'waxba' (debt)
-  final double? amountPaid;
-  final String? notes;
-  final Timestamp createdAt;
+// NEW CLASS FOR VARIANTS
+class ProductOption {
+  final String name; // e.g., "Color"
+  final List<String> values; // e.g., ["Red", "Blue"]
 
-  Sale({
-    this.saleId = '',
-    required this.storeId,
-    required this.productName,
-    required this.quantity,
-    required this.pricePerUnit,
-    required this.currency,
-    this.paymentDetails = const [],
-    this.customerName,
-    this.customerPhone,
-    required this.paymentType,
-    this.amountPaid,
-    this.notes,
-    required this.createdAt,
+  ProductOption({required this.name, required this.values});
+
+  factory ProductOption.fromJson(Map<String, dynamic> json) {
+    return ProductOption(
+      name: json['name'] ?? '',
+      values: List<String>.from(json['values'] ?? []),
+    );
+  }
+}
+
+/// Represents a single line item in a sale.
+/// Represents a single line item in a sale.
+/// Represents a single line item in a sale.
+/// Represents a single line item in a sale.
+class LineItem {
+  final String productId;
+  String productName;
+  double quantity;
+  double pricePerUnit;
+  double discount; // <--- ADDED THIS
+  final double? costPrice; // 🔥 ADDED COST PRICE
+  // Update total calculation to include discount
+  double get itemTotal => (quantity * pricePerUnit) * (1 - (discount / 100));
+
+  LineItem({
+    required this.productId,
+    this.productName = '',
+    this.quantity = 1.0,
+    this.pricePerUnit = 0.0,
+    this.discount = 0.0, // <--- ADDED THIS
+    this.costPrice, // 🔥 ADDED TO CONSTRUCTOR
   });
 
-  // Calculated property for total
-  double get itemTotal => pricePerUnit * quantity;
-
-  // Calculated property for debt amount
-  double get debtAmount {
-    if (paymentType == 'waxba') return itemTotal;
-    if (paymentType == 'badh') return itemTotal - (amountPaid ?? 0.0);
-    return 0.0;
+  factory LineItem.fromJson(Map<String, dynamic> json) {
+    return LineItem(
+      productId: json['productId'] ?? '',
+      productName: json['productName'] ?? '',
+      quantity: (json['quantity'] as num?)?.toDouble() ?? 1.0,
+      pricePerUnit: (json['pricePerUnit'] as num?)?.toDouble() ?? 0.0,
+      discount:
+          (json['discount'] as num?)?.toDouble() ?? 0.0, // <--- ADDED THIS
+    );
   }
 
-  Map<String, dynamic> toFirestore() {
+  Map<String, dynamic> toMap() {
     return {
-      'storeId': storeId,
+      'productId': productId,
       'productName': productName,
       'quantity': quantity,
       'pricePerUnit': pricePerUnit,
-      'itemTotal': itemTotal,
-      'currency': currency,
-      'paymentDetails': paymentDetails,
-      'customerName': customerName,
-      'customerPhone': customerPhone,
-      'paymentType': paymentType,
-      'amountPaid': amountPaid,
-      'debtAmount': debtAmount,
-      'notes': notes,
-      'createdAt': createdAt,
+      'discount': discount, // <--- ADDED THIS
+      'costPrice': costPrice, // 🔥 ADDED MAPPING
     };
   }
 }
 
-/// Represents a single debt record.
-class Debt {
+class Sale {
   final String id;
+  final String? customerId;
+  final String uid; // <--- 1. ADDED UID FIELD
   final String storeId;
-  final String clientName;
-  final String clientPhone;
-  final double amountDue;
-  final String reason;
-  final bool isPaid;
+  final String customerName;
+  final String customerPhone;
+  final List<LineItem> items;
+  final double totalAmount;
+  final String paymentType;
+  final Timestamp createdAt;
   final String currency;
-  final Timestamp createdAt;
-  final String? relatedSaleId;
+  final double debtAmount;
+  final double amountPaid;
+  final String? notes;
+  final String? description;
+  final String? status;
+  final String? customerWhatsapp;
+  final List<dynamic>? paymentLines;
+  final List<dynamic>? productIds;
 
-  Debt({
+  Sale({
     required this.id,
+    this.customerId,
+    required this.uid, // <--- 2. ADDED TO CONSTRUCTOR
     required this.storeId,
-    required this.clientName,
-    required this.clientPhone,
-    required this.amountDue,
-    required this.reason,
-    this.isPaid = false,
+    required this.customerName,
+    required this.customerPhone,
+    required this.items,
+    required this.totalAmount,
+    required this.paymentType,
+    required this.createdAt,
     required this.currency,
-    required this.createdAt,
-    this.relatedSaleId,
+    required this.debtAmount,
+    required this.amountPaid,
+    this.notes,
+    this.description,
+    this.status,
+    this.customerWhatsapp,
+    this.paymentLines,
+    this.productIds,
   });
 
-  factory Debt.fromFirestore(DocumentSnapshot doc) {
-    Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
-    return Debt(
-      id: doc.id,
-      storeId: data['storeId'] ?? '',
-      clientName: data['clientName'] ?? 'N/A',
-      clientPhone: data['clientPhone'] ?? 'N/A',
-      amountDue: (data['amountDue'] as num?)?.toDouble() ?? 0.0,
-      reason: data['reason'] ?? 'Purchase',
-      isPaid: data['isPaid'] ?? false,
-      currency: data['currency'] ?? 'USD',
-      createdAt: data['createdAt'] ?? Timestamp.now(),
-      relatedSaleId: data['relatedSaleId'],
+  factory Sale.fromFirestore(DocumentSnapshot doc) {
+    final data = doc.data() as Map<String, dynamic>;
+    return Sale.fromJson(data, id: doc.id);
+  }
+
+  factory Sale.fromJson(Map<String, dynamic> json, {String? id}) {
+    final paymentLines = json['paymentLines'] as List? ?? [];
+
+    double calculatedPaid = 0.0;
+    for (var line in paymentLines) {
+      final val = line['valueInInvoiceCurrency'] ?? line['amount'];
+      calculatedPaid += (val as num?)?.toDouble() ?? 0.0;
+    }
+
+    double directPaid = (json['amountPaid'] as num?)?.toDouble() ?? 0.0;
+    final finalAmountPaid =
+        (directPaid > calculatedPaid) ? directPaid : calculatedPaid;
+
+    return Sale(
+      id: id ?? json['id'] ?? '',
+      customerId: json['customerId'] ?? json['clientId'],
+      uid: json['uid'] ?? '', // <--- 3. ADDED MAPPING
+      storeId: json['storeId'] ?? '',
+      customerName: json['customerName'] ?? 'N/A',
+      customerPhone: json['customerPhone'] ?? 'N/A',
+      items: (json['items'] as List? ?? [])
+          .map((item) => LineItem.fromJson(item as Map<String, dynamic>))
+          .toList(),
+      totalAmount: (json['totalAmount'] as num?)?.toDouble() ?? 0.0,
+      status: json['status'] ??
+          json['paymentStatus'] ??
+          (finalAmountPaid >= ((json['totalAmount'] as num?)?.toDouble() ?? 0)
+              ? 'paid'
+              : 'partial'),
+      paymentType: json['paymentType'] ?? 'N/A',
+      createdAt: _timestampFromJson(json['createdAt']),
+      currency: json['invoiceCurrency'] ?? json['currency'] ?? 'USD',
+      debtAmount: (json['debtAmount'] as num?)?.toDouble() ?? 0.0,
+      amountPaid: finalAmountPaid,
+      notes: json['notes'],
+      description: json['description'],
+      customerWhatsapp: json['customerWhatsapp'],
+      paymentLines: paymentLines,
+      productIds: json['productIds'] as List? ?? [],
     );
   }
 }
 
-/// Represents a single income record.
-class Income {
-  // ... (No changes from your provided file)
-}
-
-/// Represents a single expense record.
-class Expense {
-  // ... (No changes from your provided file)
-}
-
-/// Represents a category for income, expenses, or products.
-class Category {
-  // ... (No changes from your provided file)
-}
-
 // =========================================================================
-// == UI / VIEW MODELS
-// These are helper classes used to structure data for specific widgets.
+// == UI-SPECIFIC HELPER MODELS
 // =========================================================================
 
-/// For the metric cards on the Dashboard screen.
-class Metric {
-  final String title;
-  final String value;
-  final IconData icon;
-  final Color color;
-  Metric(this.title, this.value, this.icon, this.color);
-}
-
-/// For the "Hawlaha Degdega ah" action cards on the Dashboard screen.
-class ActionItem {
-  final String title;
-  final IconData icon;
-  final Widget page;
-  ActionItem(this.title, this.icon, this.page);
-}
-
-/// For the recent transaction list on the Dashboard screen.
-class RecentTransaction {
-  final String title;
-  final String category;
-  final double amount;
-  final bool isIncome;
-  final Timestamp createdAt;
-
-  RecentTransaction({
-    required this.title,
-    required this.category,
-    required this.amount,
-    required this.isIncome,
-    required this.createdAt,
-  });
-}
-
-/// For product lists on the Dashboard screen.
-class ProductSummary {
-  final String name;
-  final int quantity; // Can be stock level or units sold
-
-  ProductSummary({required this.name, required this.quantity});
-
-  factory ProductSummary.fromProduct(Product product) {
-    return ProductSummary(
-      name: product.name,
-      quantity: product.quantity,
-    );
-  }
-}
-
-/// For the metric cards on the Reports screen.
-class AnalyticsMetric {
-  final String title;
-  final String value;
-  final String change;
-  final IconData icon;
-  final Color color;
-  final bool isGrowth;
-
-  AnalyticsMetric({
-    required this.title,
-    required this.value,
-    required this.change,
-    required this.icon,
-    required this.color,
-    required this.isGrowth,
-  });
-}
-
-/// For the alert cards on the Reports and Sales screens.
 class AlertItem {
   final String message;
   final IconData icon;
@@ -264,7 +270,6 @@ class AlertItem {
   AlertItem(this.message, this.icon, this.color);
 }
 
-/// For the metric cards on the Sales screen.
 class SalesMetric {
   final String title;
   final String value;
@@ -273,8 +278,7 @@ class SalesMetric {
   SalesMetric(this.title, this.value, this.icon, this.color);
 }
 
-/// Represents a transaction on the Sales screen list.
-class SalesTransaction {
+class OriginalSalesTransaction {
   final String productName;
   final double amount;
   final String paymentType;
@@ -282,7 +286,7 @@ class SalesTransaction {
   final String? customerName;
   final String currency;
 
-  SalesTransaction({
+  OriginalSalesTransaction({
     required this.productName,
     required this.amount,
     required this.paymentType,
@@ -291,14 +295,84 @@ class SalesTransaction {
     this.customerName,
   });
 
-  factory SalesTransaction.fromSale(Sale sale) {
-    return SalesTransaction(
-      productName: sale.productName,
-      amount: sale.itemTotal,
+  factory OriginalSalesTransaction.fromSale(Sale sale) {
+    String pName = 'Unknown Product';
+    if (sale.items.isNotEmpty) {
+      pName = sale.items[0].productName;
+    }
+    return OriginalSalesTransaction(
+      productName: pName,
+      amount: sale.totalAmount,
       paymentType: sale.paymentType,
       createdAt: sale.createdAt,
       customerName: sale.customerName,
       currency: sale.currency,
+    );
+  }
+}
+
+class Invoice {
+  final String id;
+  final String customerName;
+  final String? customerPhone;
+  final String invoiceNumber;
+  final Timestamp invoiceDate;
+  final double totalAmount;
+  final String currency;
+  String status;
+  final List<dynamic> saleIds;
+
+  Invoice(
+      {required this.id,
+      required this.customerName,
+      this.customerPhone,
+      required this.invoiceNumber,
+      required this.invoiceDate,
+      required this.totalAmount,
+      required this.currency,
+      required this.status,
+      required this.saleIds});
+
+  factory Invoice.fromFirestore(DocumentSnapshot doc) {
+    Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
+    return Invoice.fromJson(data, id: doc.id);
+  }
+
+  factory Invoice.fromJson(Map<String, dynamic> json, {String? id}) {
+    return Invoice(
+      id: id ?? json['id'] ?? '',
+      customerName: json['customerName'] ?? 'N/A',
+      customerPhone: json['customerPhone'],
+      invoiceNumber: json['invoiceNumber'] ?? (id ?? '').substring(0, 6),
+      invoiceDate: _timestampFromJson(json['invoiceDate']),
+      totalAmount: (json['totalAmount'] as num?)?.toDouble() ?? 0.0,
+      currency: json['currency'] ?? 'USD',
+      status: json['status'] ?? 'Unpaid',
+      saleIds: json['saleIds'] as List<dynamic>? ?? [],
+    );
+  }
+}
+
+class Branch {
+  final String id;
+  final String storeId;
+  final String name;
+  final String? address;
+
+  Branch({
+    required this.id,
+    required this.storeId,
+    required this.name,
+    this.address,
+  });
+
+  factory Branch.fromFirestore(DocumentSnapshot doc) {
+    Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
+    return Branch(
+      id: doc.id,
+      storeId: data['storeId'] ?? '',
+      name: data['name'] ?? 'Main Branch',
+      address: data['address'],
     );
   }
 }

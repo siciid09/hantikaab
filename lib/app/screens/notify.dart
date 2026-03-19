@@ -1,4 +1,4 @@
-// lib/app/screens/notify.dart (REFACTORED)
+// lib/app/screens/notify.dart
 
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -7,8 +7,26 @@ import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:hantikaab/app/auth/authprovider.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:hantikaab/app/screens/models/appmodel.dart'; // Ensure Product model is available
 
-// --- DATA MODEL for a Notification ---
+// --- Timestamp Helper ---
+Timestamp _timestampFromJson(dynamic json) {
+  if (json is Timestamp) return json;
+  if (json is String) {
+    try {
+      return Timestamp.fromDate(DateTime.parse(json));
+    } catch (e) {
+      return Timestamp.now();
+    }
+  }
+  if (json is Map && json.containsKey('_seconds')) {
+    return Timestamp(json['_seconds'], json['_nanoseconds'] ?? 0);
+  }
+  return Timestamp.now();
+}
+
+// --- DATA MODEL ---
 class AppNotification {
   final String id;
   final String title;
@@ -26,20 +44,145 @@ class AppNotification {
     required this.createdAt,
   });
 
-  factory AppNotification.fromFirestore(DocumentSnapshot doc) {
+  factory AppNotification.fromFirestore(
+      DocumentSnapshot doc, bool isReadLocally) {
     Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
     return AppNotification(
       id: doc.id,
       title: data['title'] ?? 'No Title',
       message: data['message'] ?? 'No message content.',
       type: data['type'] ?? 'general',
-      isRead: data['isRead'] ?? false,
-      createdAt: data['createdAt'] ?? Timestamp.now(),
+      isRead: isReadLocally,
+      createdAt: _timestampFromJson(data['createdAt']),
+    );
+  }
+
+  factory AppNotification.fromJson(Map<String, dynamic> json) {
+    return AppNotification(
+      id: json['id'] ?? '',
+      title: json['title'] ?? 'No Title',
+      message: json['message'] ?? 'No message content.',
+      type: json['type'] ?? 'general',
+      isRead: json['isRead'] ?? false,
+      createdAt: _timestampFromJson(json['createdAt']),
     );
   }
 }
 
-// --- Notification Screen UI ---
+// =============================================================================
+// 🔔 NOTIFICATION LOGIC (TRIGGERS)
+// =============================================================================
+class NotificationLogic {
+  /// Checks product stock and triggers alerts for items with <= 5 quantity
+  /// Call this on app init or when inventory is refreshed.
+  static Future<void> checkLowStock(
+      BuildContext context, List<Product> products, String storeId) async {
+    final prefs = await SharedPreferences.getInstance();
+    final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+
+    for (var product in products) {
+      if (product.quantity <= 5) {
+        // Unique key to prevent spamming the same alert multiple times a day
+        String alertKey = 'low_stock_${product.id}_$today';
+        bool alreadyAlerted = prefs.getBool(alertKey) ?? false;
+
+        if (!alreadyAlerted) {
+          // 1. Create Cloud Notification (Persistent)
+          await FirebaseFirestore.instance.collection('notifications').add({
+            'storeId': storeId,
+            'title': '⚠️ Low Stock Alert',
+            'message':
+                '${product.name} is running low! Only ${product.quantity} left.',
+            'type': 'low_stock',
+            'targetType': 'store',
+            'targetStores': [storeId],
+            'createdAt': FieldValue.serverTimestamp(),
+            'isRead': false,
+          });
+
+          // 2. Local Visual Trigger (Snackbar or Local Push)
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                    "⚠️ ${product.name} is low on stock (${product.quantity})"),
+                backgroundColor: Colors.orange.shade800,
+                duration: const Duration(seconds: 4),
+              ),
+            );
+          }
+
+          // Mark as alerted for today
+          await prefs.setBool(alertKey, true);
+        }
+      }
+    }
+  }
+
+  /// Checks daily sales count and triggers milestone alert
+  /// Call this after a successful sale in add_sale.dart
+  static Future<void> checkSalesMilestone(
+      BuildContext context, String storeId) async {
+    final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+
+    // Get sales count for today from Firestore to be accurate
+    final startOfDay = Timestamp.fromDate(
+        DateTime.now().copyWith(hour: 0, minute: 0, second: 0));
+    final endOfDay = Timestamp.fromDate(
+        DateTime.now().copyWith(hour: 23, minute: 59, second: 59));
+
+    final query = await FirebaseFirestore.instance
+        .collection('sales')
+        .where('storeId', isEqualTo: storeId)
+        .where('createdAt', isGreaterThanOrEqualTo: startOfDay)
+        .where('createdAt', isLessThanOrEqualTo: endOfDay)
+        .count()
+        .get();
+
+    final count = query.count;
+
+    if (count == 6) {
+      // 1. Create Cloud Notification
+      await FirebaseFirestore.instance.collection('notifications').add({
+        'storeId': storeId,
+        'title': '🎉 Great Job!',
+        'message': 'Congratulations! You made 6 sales today! 🚀 Keep it up!',
+        'type': 'sale_milestone',
+        'targetType': 'store',
+        'targetStores': [storeId],
+        'createdAt': FieldValue.serverTimestamp(),
+        'isRead': false,
+      });
+
+      // 2. Local Visual Trigger
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Row(
+              children: [
+                const Icon(Ionicons.rocket, color: Colors.white),
+                const SizedBox(width: 10),
+                Expanded(
+                    child: Text("🎉 Congratulations! You hit 6 sales today!",
+                        style: GoogleFonts.poppins())),
+              ],
+            ),
+            backgroundColor: Colors.amber.shade700,
+            behavior: SnackBarBehavior.floating,
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            duration: const Duration(seconds: 5),
+          ),
+        );
+      }
+    }
+  }
+}
+
+// =============================================================================
+// 📱 NOTIFICATION SCREEN
+// =============================================================================
+
 class NotificationScreen extends StatefulWidget {
   const NotificationScreen({super.key});
 
@@ -48,8 +191,30 @@ class NotificationScreen extends StatefulWidget {
 }
 
 class _NotificationScreenState extends State<NotificationScreen> {
-  late Stream<List<AppNotification>> _notificationsStream;
-  late String _storeId;
+  Stream<List<AppNotification>>? _notificationsStream;
+  String _storeId = '';
+  List<String> _readIds = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadReadStatus();
+  }
+
+  Future<void> _loadReadStatus() async {
+    final prefs = await SharedPreferences.getInstance();
+    setState(() {
+      _readIds = prefs.getStringList('read_notifications') ?? [];
+    });
+  }
+
+  Future<void> _markLocalRead(String id) async {
+    if (!_readIds.contains(id)) {
+      setState(() => _readIds.add(id));
+      final prefs = await SharedPreferences.getInstance();
+      prefs.setStringList('read_notifications', _readIds);
+    }
+  }
 
   @override
   void didChangeDependencies() {
@@ -65,22 +230,30 @@ class _NotificationScreenState extends State<NotificationScreen> {
     } else {
       _notificationsStream = FirebaseFirestore.instance
           .collection('notifications')
-          .where('storeId', isEqualTo: _storeId)
           .orderBy('createdAt', descending: true)
-          .limit(50) // Limit to the last 50 notifications for performance
+          .limit(50)
           .snapshots()
-          .map((snapshot) => snapshot.docs
-              .map((doc) => AppNotification.fromFirestore(doc))
-              .toList());
-    }
-  }
+          .map((snapshot) {
+        return snapshot.docs
+            .map((doc) {
+              final data = doc.data();
+              bool isForMe = false;
+              if (data['targetType'] == 'all') isForMe = true;
+              if (data['targetStores'] is List &&
+                  (data['targetStores'] as List).contains(_storeId)) {
+                isForMe = true;
+              }
+              if (data['storeId'] == _storeId) isForMe = true;
 
-  Future<void> _markAsRead(String notificationId) async {
-    if (_storeId.isEmpty) return;
-    await FirebaseFirestore.instance
-        .collection('notifications')
-        .doc(notificationId)
-        .update({'isRead': true});
+              if (!isForMe) return null;
+
+              bool isReadLocally = _readIds.contains(doc.id);
+              return AppNotification.fromFirestore(doc, isReadLocally);
+            })
+            .whereType<AppNotification>()
+            .toList();
+      });
+    }
   }
 
   @override
@@ -113,10 +286,24 @@ class _NotificationScreenState extends State<NotificationScreen> {
               return _NotificationCard(
                 notification: notification,
                 onTap: () {
-                  if (!notification.isRead) {
-                    _markAsRead(notification.id);
-                  }
-                  // TODO: Implement navigation based on notification.metadata if needed
+                  _markLocalRead(notification.id);
+                  showDialog(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                            title: Text(notification.title,
+                                style: GoogleFonts.poppins(
+                                    fontWeight: FontWeight.bold)),
+                            content: SingleChildScrollView(
+                              child: Text(notification.message,
+                                  style: GoogleFonts.poppins()),
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(ctx),
+                                child: const Text("Close"),
+                              )
+                            ],
+                          ));
                 },
               );
             },
@@ -159,19 +346,19 @@ class _NotificationScreenState extends State<NotificationScreen> {
   }
 }
 
-// --- Reusable Notification Card Widget ---
 class _NotificationCard extends StatelessWidget {
   final AppNotification notification;
   final VoidCallback onTap;
 
   const _NotificationCard({required this.notification, required this.onTap});
 
-  // Helper to get icon and color based on notification type
   Map<String, dynamic> _getAppearance(String type) {
     switch (type) {
+      case 'admin_announcement':
+        return {'icon': Ionicons.megaphone_outline, 'color': Colors.blueAccent};
       case 'sale_milestone':
         return {
-          'icon': Ionicons.trophy_outline,
+          'icon': Ionicons.rocket_outline,
           'color': Colors.amber.shade700
         };
       case 'low_stock':
@@ -186,10 +373,6 @@ class _NotificationCard extends StatelessWidget {
         };
       case 'debt_reminder':
         return {'icon': Ionicons.document_text_outline, 'color': Colors.purple};
-      case 'report_summary':
-        return {'icon': Ionicons.stats_chart_outline, 'color': Colors.blue};
-      case 'motivational':
-        return {'icon': Ionicons.rocket_outline, 'color': Colors.green};
       default:
         return {
           'icon': Ionicons.information_circle_outline,
@@ -240,6 +423,8 @@ class _NotificationCard extends StatelessWidget {
                     const SizedBox(height: 4.0),
                     Text(
                       notification.message,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: GoogleFonts.poppins(
                         fontSize: 14,
                         color: Colors.grey.shade700,

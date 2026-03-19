@@ -1,110 +1,28 @@
-// lib/app/screens/invoices.dart
-import 'package:flutter/material.dart';
+// File: lib/app/screens/invoices.dart
+
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:hantikaab/app/auth/authprovider.dart';
-import 'package:hantikaab/app/models/sale_transaction.dart';
 import 'package:hantikaab/app/screens/settings.dart';
-import 'package:hantikaab/app/services/pdf_invoice_service.dart';
-import 'package:intl/intl.dart';
+import 'package:hantikaab/app/services/api_service.dart';
 import 'dart:async';
+import 'package:hantikaab/app/screens/models/appmodel.dart';
 import 'dart:typed_data';
 import 'package:provider/provider.dart';
 import 'package:pdf/pdf.dart';
 import 'package:printing/printing.dart';
-import 'package:file_saver/file_saver.dart'; // <-- Import the new package
+import 'package:file_saver/file_saver.dart';
+import 'package:hantikaab/app/widgets/api_error_widget.dart';
+import 'package:hantikaab/helpers/localization_helper.dart';
 
-// Data Models (Invoice, Sale)
-class Invoice {
-  final String id;
-  final String customerName;
-  final String? customerPhone;
-  final String invoiceNumber;
-  final Timestamp invoiceDate;
-  final double totalAmount;
-  final String currency;
-  String status;
-  final List<dynamic> saleIds;
+// --- Local PDF Generation Import ---
+import 'package:hantikaab/app/services/pdf/pdf_templates.dart';
 
-  Invoice(
-      {required this.id,
-      required this.customerName,
-      this.customerPhone,
-      required this.invoiceNumber,
-      required this.invoiceDate,
-      required this.totalAmount,
-      required this.currency,
-      required this.status,
-      required this.saleIds});
-
-  factory Invoice.fromFirestore(DocumentSnapshot doc) {
-    Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
-    return Invoice(
-        id: doc.id,
-        customerName: data['customerName'] ?? 'N/A',
-        customerPhone: data['customerPhone'],
-        invoiceNumber: data['invoiceNumber'] ?? doc.id.substring(0, 6),
-        invoiceDate: data['invoiceDate'] ?? Timestamp.now(),
-        totalAmount: (data['totalAmount'] as num?)?.toDouble() ?? 0.0,
-        currency: data['currency'] ?? 'USD',
-        status: data['status'] ?? 'Unpaid',
-        saleIds: data['saleIds'] ?? []);
-  }
-}
-
-class Sale {
-  final String id;
-  final List<LineItem> items;
-  final String customerName;
-  final String? customerPhone;
-  final double totalAmount;
-  final double? amountPaid;
-  final double? debtAmount;
-  final String paymentType;
-  final List<dynamic>? paymentDetails;
-  final Timestamp createdAt;
-  final String currency;
-
-  Sale({
-    required this.id,
-    required this.items,
-    required this.customerName,
-    this.customerPhone,
-    required this.totalAmount,
-    required this.amountPaid,
-    required this.debtAmount,
-    required this.paymentType,
-    required this.paymentDetails,
-    required this.createdAt,
-    required this.currency,
-  });
-
-  factory Sale.fromFirestore(DocumentSnapshot doc) {
-    Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
-    return Sale(
-      id: doc.id,
-      items: (data['items'] as List<dynamic>?)
-              ?.map((item) => LineItem(
-                    productName: item['productName'] ?? '',
-                    quantity: (item['quantity'] as num?)?.toDouble() ?? 0.0,
-                    pricePerUnit:
-                        (item['pricePerUnit'] as num?)?.toDouble() ?? 0.0,
-                  ))
-              .toList() ??
-          [],
-      customerName: data['customerName'] ?? 'N/A',
-      customerPhone: data['customerPhone'],
-      totalAmount: (data['totalAmount'] as num?)?.toDouble() ?? 0.0,
-      amountPaid: (data['amountPaid'] as num?)?.toDouble(),
-      debtAmount: (data['debtAmount'] as num?)?.toDouble(),
-      paymentType: data['paymentType'] ?? 'dhamaan',
-      paymentDetails: data['paymentDetails'],
-      createdAt: data['createdAt'] ?? Timestamp.now(),
-      currency: data['currency'] ?? 'USD',
-    );
-  }
-}
+// Re-use widgets from sales_screen
+import 'package:hantikaab/app/screens/sales_screen.dart'
+    show SaleCard, ViewSaleDetailsPage, EditSalePage;
 
 class InvoiceScreen extends StatefulWidget {
   final bool startWithAddInvoice;
@@ -113,31 +31,53 @@ class InvoiceScreen extends StatefulWidget {
   State<InvoiceScreen> createState() => _InvoiceScreenState();
 }
 
-class _InvoiceScreenState extends State<InvoiceScreen> {
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
-  late String _currentStoreId;
-  Map<String, dynamic>? _storeDetails;
+class _InvoiceScreenState extends State<InvoiceScreen>
+    with SingleTickerProviderStateMixin {
+  // --- API & State Management ---
+  late ApiService _apiService;
+
+  // Cache variables for Speed Optimization
   StoreSettings _storeSettings = StoreSettings();
+  Map<String, dynamic> _storeDetails = {};
+  LocalizationHelper _localizationHelper = LocalizationHelper('en');
   bool _isInit = true;
 
   late bool _isAddingNewInvoice;
 
-  List<Invoice> _invoices = [];
-  DocumentSnapshot? _lastInvoiceDocument;
-  bool _isFetchingInvoices = false;
-  bool _hasMoreInvoices = true;
-  final int _invoiceLimit = 10;
-  String _listDateFilter = "All";
-  String _listStatusFilter = "All";
+  // --- Data Storage (Client-Side Filtering) ---
+  List<Sale> _allInvoices = []; // Raw data from API
+  List<Sale> _displayedInvoices = []; // Filtered data for UI
+  PaginationData _pagination = PaginationData();
+
+  Future<SalesPageData>? _salesListData; // For the "Add New" list
+
+  // --- Filters ---
+  String _listDateFilter = "This Month";
+
+  // Maps UI Text to Internal Status ID
+  final Map<String, String> _statusMap = {
+    'Dhamaan': 'all',
+    'Aan Bixin': 'unpaid',
+    'Badh': 'partial',
+    'Bixiyay': 'paid',
+  };
+
+  String _listStatusFilter = "all"; // internal value (e.g. 'unpaid')
+
+  DateTime _listStartDate = DateTime.now();
+  DateTime _listEndDate = DateTime.now();
   final TextEditingController _listSearchController = TextEditingController();
-  List<Sale> _sales = [];
-  DocumentSnapshot? _lastSaleDocument;
-  bool _isFetchingSales = false;
-  bool _hasMoreSales = true;
-  final int _saleLimit = 10;
-  String _addDateFilter = "All";
-  DateTimeRange? _addCustomDateRange;
+  int _listCurrentPage = 1;
+
+  // Add Mode Filters
+  String _addDateFilter = "This Year";
+  DateTime _addStartDate = DateTime.now();
+  DateTime _addEndDate = DateTime.now();
   final TextEditingController _addSearchController = TextEditingController();
+  int _addCurrentPage = 1;
+
+  // --- Loading States ---
+  bool _isLoadingPage = true; // Shows Skeleton
 
   @override
   void initState() {
@@ -149,21 +89,38 @@ class _InvoiceScreenState extends State<InvoiceScreen> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (_isInit) {
-      final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
-      _currentStoreId = authProvider.storeId ?? '';
-      _fetchStoreDetailsAndSettings();
+      _apiService = Provider.of<ApiService>(context, listen: false);
 
-      if (_isAddingNewInvoice) {
-        _fetchSales();
-      } else {
-        _fetchInvoices();
-      }
+      // Initial load for UI (Language/Currency) and Caching for PDF
+      _fetchSettingsAndDetails();
+
+      _setInitialDateFilters();
+
+      // Fetch Data
+      _fetchInvoiceList();
+      if (_isAddingNewInvoice) _fetchAddList();
 
       _listSearchController
           .addListener(() => _onFilterChanged(isInvoiceList: true));
       _addSearchController
           .addListener(() => _onFilterChanged(isInvoiceList: false));
       _isInit = false;
+    }
+  }
+
+  Future<void> _fetchSettingsAndDetails() async {
+    try {
+      final settings = await _apiService.getSettings();
+      final details = await _apiService.getStoreDetails();
+      if (mounted) {
+        setState(() {
+          _storeSettings = settings;
+          _storeDetails = details;
+          _localizationHelper = LocalizationHelper(settings.language);
+        });
+      }
+    } catch (e) {
+      debugPrint("Error loading initial settings: $e");
     }
   }
 
@@ -174,291 +131,120 @@ class _InvoiceScreenState extends State<InvoiceScreen> {
     super.dispose();
   }
 
-  Future<void> _fetchStoreDetailsAndSettings() async {
-    if (_currentStoreId.isEmpty) return;
+  void _setInitialDateFilters() {
+    final now = DateTime.now();
+    // Default Invoice List to This Month
+    _listStartDate = DateTime(now.year, now.month, 1);
+    _listEndDate =
+        DateTime(now.year, now.month + 1, 0).copyWith(hour: 23, minute: 59);
+    _listDateFilter = "This Month";
+
+    // Default Add List to This Year
+    _addStartDate = DateTime(now.year, 1, 1);
+    _addEndDate = DateTime(now.year, 12, 31).copyWith(hour: 23, minute: 59);
+    _addDateFilter = "This Year";
+  }
+
+  // ===========================================================================
+  // 🚀 CORE FIX: CLIENT-SIDE FILTERING STRATEGY
+  // ===========================================================================
+
+  Future<void> _fetchInvoiceList({int page = 1, bool isRefresh = false}) async {
+    if (!isRefresh && page == 1) {
+      setState(() => _isLoadingPage = true);
+    }
+
+    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+    final userRole = authProvider.user?.role ?? 'user';
+    final userId = authProvider.userId;
+    String? filterUserId = (userRole != 'admin') ? userId : null;
+
     try {
-      final settingsService = SettingsService(storeId: _currentStoreId);
-      final settings = await settingsService.settingsStream.first;
-      final doc =
-          await _firestore.collection('stores').doc(_currentStoreId).get();
+      // 1. REQUEST 'ALL' DATA from API (Ignore status filter here)
+      final data = await _apiService.getSalesPageData(
+        view: 'invoices',
+        currency: _storeSettings.currencies.isNotEmpty
+            ? _storeSettings.currencies.first
+            : 'USD',
+        startDate: _listStartDate,
+        endDate: _listEndDate,
+        page: page,
+        searchQuery: _listSearchController.text,
+        status: 'all', // ALWAYS fetch all, filter locally
+        userId: filterUserId,
+      );
+
       if (mounted) {
         setState(() {
-          _storeDetails = doc.data();
-          _storeSettings = settings;
+          _listCurrentPage = page;
+          if (page == 1) {
+            _allInvoices = data.salesList;
+          } else {
+            _allInvoices.addAll(data.salesList);
+          }
+          _pagination = data.pagination;
+
+          // 2. APPLY LOCAL FILTER (Robust Case-Insensitive Check)
+          _applyLocalFilters();
+
+          _isLoadingPage = false;
         });
       }
     } catch (e) {
-      print("Error fetching store details: $e");
+      debugPrint("Error fetching invoices: $e");
+      if (mounted) setState(() => _isLoadingPage = false);
     }
   }
 
-  // lib/app/screens/invoices.dart
-
-  Future<void> _handleInvoiceAction(String action, dynamic item) async {
-    Invoice? invoice;
-    Sale? sale;
-
-    // Show a loading indicator
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (BuildContext context) {
-        return const Center(child: CircularProgressIndicator());
-      },
-    );
-
-    try {
-      if (item is Invoice) {
-        invoice = item;
-        if (invoice.saleIds.isEmpty) {
-          throw Exception('This invoice is not linked to any sale.');
-        }
-        final saleDoc = await _firestore
-            .collection('sales')
-            .doc(invoice.saleIds.first)
-            .get();
-        if (saleDoc.exists) {
-          sale = Sale.fromFirestore(saleDoc);
-        } else {
-          throw Exception('Could not find the original sale for this invoice.');
-        }
-      } else if (item is Sale) {
-        sale = item;
-      }
-
-      if (sale == null) return;
-
-      if (action == 'create') {
-        invoice = await _createInvoiceFromSale(sale);
-        if (invoice == null) {
-          throw Exception('Failed to create invoice.');
-        }
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content:
-                Text('Invoice ${invoice?.invoiceNumber} created successfully!'),
-            backgroundColor: Colors.green,
-          ));
-        }
-      }
-
-      if (invoice == null) return;
-
-      if (['view', 'share', 'download'].contains(action)) {
-        final pdfService = PdfInvoiceService(
-          sale: sale,
-          invoice: invoice,
-          storeDetails: _storeDetails ?? {},
-          settings: _storeSettings,
-        );
-        final Uint8List pdfBytes = await pdfService.generatePdf();
-
-        // Dismiss the loading indicator before showing the next screen/dialog
-        Navigator.of(context, rootNavigator: true).pop();
-
-        switch (action) {
-          case 'view':
-            await Navigator.of(context).push(MaterialPageRoute(
-                builder: (context) => Scaffold(
-                      appBar: AppBar(
-                          title: Text('Invoice Preview',
-                              style: GoogleFonts.poppins(color: Colors.white)),
-                          foregroundColor: Colors.white,
-                          backgroundColor: Theme.of(context).primaryColor),
-                      body: PdfPreview(
-                          build: (format) => pdfBytes,
-                          allowSharing: true,
-                          allowPrinting: true,
-                          canChangePageFormat: false,
-                          canDebug: false),
-                    )));
-            break;
-          case 'share':
-            await Printing.sharePdf(
-                bytes: pdfBytes,
-                filename: 'invoice_${invoice.invoiceNumber}.pdf');
-            break;
-          case 'download':
-            // ✅ CORRECTED DOWNLOAD LOGIC
-            String fileName = 'invoice_${invoice.invoiceNumber}';
-            await FileSaver.instance.saveFile(
-              name: '$fileName.pdf', // <-- Add the extension to the name
-              bytes: pdfBytes,
-              mimeType: MimeType.pdf,
-            );
-            if (mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text(
-                      'Invoice downloaded successfully to your Downloads folder.'),
-                  backgroundColor: Colors.green,
-                ),
-              );
-            }
-            break;
-        }
-      } else {
-        // Dismiss loading indicator for non-PDF actions
-        Navigator.of(context, rootNavigator: true).pop();
-        switch (action) {
-          case 'mark_paid':
-            _updateInvoiceStatus(invoice.id, 'Paid');
-            break;
-          case 'mark_unpaid':
-            _updateInvoiceStatus(invoice.id, 'Unpaid');
-            break;
-        }
-      }
-
-      if (action == 'create') {
-        _onFilterChanged(isInvoiceList: true);
-        setState(() => _isAddingNewInvoice = false);
-      }
-    } catch (e) {
-      // Dismiss the loading indicator on error
-      Navigator.of(context, rootNavigator: true).pop();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('Error: ${e.toString()}'),
-          backgroundColor: Colors.red,
-        ));
-      }
+  void _applyLocalFilters() {
+    if (_listStatusFilter == 'all') {
+      _displayedInvoices = List.from(_allInvoices);
+    } else {
+      // FIX: Filter strictly by lowercase comparison to handle "Unpaid" vs "unpaid"
+      _displayedInvoices = _allInvoices.where((inv) {
+        // Map sale status to invoice status if needed,
+        // usually sale.status is 'paid', 'unpaid', 'partial'
+        final status = (inv.status)?.toLowerCase();
+        return status == _listStatusFilter.toLowerCase();
+      }).toList();
     }
   }
 
-  String _formatCurrency(double amount, String currency) {
-    if (currency == 'USD') {
-      return NumberFormat.currency(locale: 'en_US', symbol: '\$')
-          .format(amount);
-    } else if (currency == 'SLSH') {
-      return 'SLSH ${NumberFormat('#,##0', 'en_US').format(amount)}';
-    }
-    return '$currency ${NumberFormat('#,##0.00', 'en_US').format(amount)}';
+  Future<void> _fetchAddList({int page = 1}) async {
+    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+    final userId =
+        (authProvider.user?.role != 'admin') ? authProvider.userId : null;
+
+    setState(() {
+      _addCurrentPage = page;
+      _salesListData = _apiService.getSalesPageData(
+        view: 'invoices',
+        currency: 'USD',
+        startDate: _addStartDate,
+        endDate: _addEndDate,
+        page: _addCurrentPage,
+        searchQuery: _addSearchController.text,
+        status: 'all',
+        userId: userId,
+      );
+    });
   }
 
   void _onFilterChanged({required bool isInvoiceList}) {
-    Future.delayed(const Duration(milliseconds: 400), () {
+    // Debounce slightly
+    Future.delayed(const Duration(milliseconds: 300), () {
       if (!mounted) return;
       if (isInvoiceList) {
-        setState(() {
-          _invoices.clear();
-          _lastInvoiceDocument = null;
-          _hasMoreInvoices = true;
-        });
-        _fetchInvoices();
+        _fetchInvoiceList(page: 1);
       } else {
-        setState(() {
-          _sales.clear();
-          _lastSaleDocument = null;
-          _hasMoreSales = true;
-        });
-        _fetchSales();
+        _fetchAddList(page: 1);
       }
     });
   }
 
-  Future<void> _fetchInvoices({bool loadMore = false}) async {
-    if (_isFetchingInvoices || _currentStoreId.isEmpty) return;
-    setState(() => _isFetchingInvoices = true);
-
-    Query query = _firestore
-        .collection('invoices')
-        .where('storeId', isEqualTo: _currentStoreId)
-        .orderBy('invoiceDate', descending: true);
-
-    if (_listStatusFilter != "All") {
-      query = query.where('status', isEqualTo: _listStatusFilter);
-    }
-
-    query = _applyDateFilter(query, _listDateFilter, null, 'invoiceDate');
-
-    if (loadMore && _lastInvoiceDocument != null) {
-      query = query.startAfterDocument(_lastInvoiceDocument!);
-    }
-
-    query = query.limit(_invoiceLimit);
-
-    try {
-      final querySnapshot = await query.get();
-      if (querySnapshot.docs.length < _invoiceLimit) _hasMoreInvoices = false;
-
-      if (querySnapshot.docs.isNotEmpty) {
-        _lastInvoiceDocument = querySnapshot.docs.last;
-      }
-
-      List<Invoice> newInvoices =
-          querySnapshot.docs.map((doc) => Invoice.fromFirestore(doc)).toList();
-
-      if (_listSearchController.text.isNotEmpty) {
-        String queryText = _listSearchController.text.toLowerCase();
-        newInvoices = newInvoices
-            .where((inv) =>
-                inv.customerName.toLowerCase().contains(queryText) ||
-                inv.invoiceNumber.toLowerCase().contains(queryText) ||
-                (inv.customerPhone ?? '').toLowerCase().contains(queryText))
-            .toList();
-      }
-
-      if (mounted) {
-        setState(() {
-          if (loadMore) {
-            _invoices.addAll(newInvoices);
-          } else {
-            _invoices = newInvoices;
-          }
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _isFetchingInvoices = false);
-    }
-  }
-
-  Future<void> _fetchSales({bool loadMore = false}) async {
-    if (_isFetchingSales || _currentStoreId.isEmpty) return;
-    setState(() => _isFetchingSales = true);
-    Query query = _firestore
-        .collection('sales')
-        .where('storeId', isEqualTo: _currentStoreId)
-        .orderBy('createdAt', descending: true);
-
-    query = _applyDateFilter(
-        query, _addDateFilter, _addCustomDateRange, 'createdAt');
-
-    if (loadMore && _lastSaleDocument != null) {
-      query = query.startAfterDocument(_lastSaleDocument!);
-    }
-    query = query.limit(_saleLimit);
-
-    try {
-      final querySnapshot = await query.get();
-      if (querySnapshot.docs.length < _saleLimit) _hasMoreSales = false;
-      if (querySnapshot.docs.isNotEmpty) {
-        _lastSaleDocument = querySnapshot.docs.last;
-      }
-
-      List<Sale> newSales =
-          querySnapshot.docs.map((doc) => Sale.fromFirestore(doc)).toList();
-      if (_addSearchController.text.isNotEmpty) {
-        String queryText = _addSearchController.text.toLowerCase();
-        newSales = newSales
-            .where((s) =>
-                s.customerName.toLowerCase().contains(queryText) ||
-                (s.customerPhone ?? '').toLowerCase().contains(queryText))
-            .toList();
-      }
-      if (mounted) {
-        setState(() {
-          if (loadMore) {
-            _sales.addAll(newSales);
-          } else {
-            _sales = newSales;
-          }
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _isFetchingSales = false);
-    }
-  }
+  // ===========================================================================
+  // === UI BUILD ===
+  // ===========================================================================
 
   @override
   Widget build(BuildContext context) {
@@ -503,39 +289,62 @@ class _InvoiceScreenState extends State<InvoiceScreen> {
     );
   }
 
+  // --- INVOICE LIST VIEW (With Skeleton) ---
   Widget _buildInvoiceListView() {
     return Column(
       children: [
         _buildControlsHeader(isInvoiceList: true),
         Expanded(
-          child: _isFetchingInvoices && _invoices.isEmpty
-              ? const Center(child: CircularProgressIndicator())
-              : _invoices.isEmpty
-                  ? Center(
-                      child: Text('No invoices found.',
-                          style: GoogleFonts.poppins()))
-                  : ListView.builder(
-                      padding: const EdgeInsets.all(8.0),
-                      itemCount: _invoices.length + (_hasMoreInvoices ? 1 : 0),
-                      itemBuilder: (context, index) {
-                        if (index == _invoices.length) {
-                          return _buildLoadMoreButton(
-                              () => _fetchInvoices(loadMore: true),
-                              _isFetchingInvoices);
-                        }
-                        return _InvoiceListCard(
-                          invoice: _invoices[index],
-                          onFormatCurrency: _formatCurrency,
-                          onActionSelected: (action) =>
-                              _handleInvoiceAction(action, _invoices[index]),
-                        );
-                      },
-                    ),
+          child: _isLoadingPage && _displayedInvoices.isEmpty
+              ? _buildSkeletonList()
+              : RefreshIndicator(
+                  onRefresh: () => _fetchInvoiceList(page: 1, isRefresh: true),
+                  child: _displayedInvoices.isEmpty
+                      ? Center(
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(Ionicons.document_text_outline,
+                                  size: 60,
+                                  color: Colors.grey.withOpacity(0.5)),
+                              const SizedBox(height: 16),
+                              Text('No invoices found.',
+                                  style:
+                                      GoogleFonts.poppins(color: Colors.grey)),
+                              TextButton(
+                                  onPressed: () {
+                                    setState(() {
+                                      _listStatusFilter = 'all';
+                                      _listDateFilter = 'This Month';
+                                      _setInitialDateFilters();
+                                    });
+                                    _fetchInvoiceList();
+                                  },
+                                  child: const Text("Reset Filters"))
+                            ],
+                          ),
+                        )
+                      : ListView.builder(
+                          padding: const EdgeInsets.all(8.0),
+                          itemCount: _displayedInvoices.length + 1,
+                          itemBuilder: (context, index) {
+                            if (index == _displayedInvoices.length) {
+                              return _buildLoadMoreButton(
+                                hasMore: _pagination.hasMore,
+                                onPressed: () => _fetchInvoiceList(
+                                    page: _listCurrentPage + 1),
+                              );
+                            }
+                            return _buildCard(sale: _displayedInvoices[index]);
+                          },
+                        ),
+                ),
         ),
       ],
     );
   }
 
+  // --- ADD NEW INVOICE VIEW ---
   Widget _buildAddNewInvoiceView() {
     return Column(
       children: [
@@ -546,105 +355,180 @@ class _InvoiceScreenState extends State<InvoiceScreen> {
               style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
         ),
         Expanded(
-          child: _isFetchingSales && _sales.isEmpty
-              ? const Center(child: CircularProgressIndicator())
-              : _sales.isEmpty
-                  ? Center(
-                      child: Text(
-                      'No sales found for the selected filters.',
-                      style: GoogleFonts.poppins(),
-                      textAlign: TextAlign.center,
-                    ))
-                  : ListView.builder(
-                      padding: const EdgeInsets.all(8.0),
-                      itemCount: _sales.length + (_hasMoreSales ? 1 : 0),
-                      itemBuilder: (context, index) {
-                        if (index == _sales.length) {
-                          return _buildLoadMoreButton(
-                              () => _fetchSales(loadMore: true),
-                              _isFetchingSales);
-                        }
-                        return _SaleListCard(
-                          sale: _sales[index],
-                          onFormatCurrency: _formatCurrency,
-                          onAddInvoice: () =>
-                              _showConfirmationDialog(_sales[index]),
-                          onViewSale: () =>
-                              _showSaleDetailsDialog(context, _sales[index]),
-                        );
-                      },
-                    ),
+          child: FutureBuilder<SalesPageData>(
+            future: _salesListData,
+            builder: (context, snapshot) {
+              if (snapshot.connectionState == ConnectionState.waiting &&
+                  snapshot.data == null) {
+                return _buildSkeletonList();
+              }
+              if (snapshot.hasError) {
+                return ApiErrorWidget(
+                  error: snapshot.error!,
+                  onRetry: () => _onFilterChanged(isInvoiceList: false),
+                );
+              }
+              if (!snapshot.hasData || snapshot.data!.salesList.isEmpty) {
+                return Center(
+                  child: Text(
+                    'No sales found for the selected filters.',
+                    style: GoogleFonts.poppins(),
+                    textAlign: TextAlign.center,
+                  ),
+                );
+              }
+
+              final sales = snapshot.data!.salesList;
+              final pagination = snapshot.data!.pagination;
+
+              return RefreshIndicator(
+                onRefresh: () => _fetchAddList(page: 1),
+                child: ListView.builder(
+                  padding: const EdgeInsets.all(8.0),
+                  itemCount: sales.length + 1,
+                  itemBuilder: (context, index) {
+                    if (index == sales.length) {
+                      return _buildLoadMoreButton(
+                        hasMore: pagination.hasMore,
+                        onPressed: () =>
+                            _fetchAddList(page: _addCurrentPage + 1),
+                      );
+                    }
+                    return _buildCard(sale: sales[index], isCreateMode: true);
+                  },
+                ),
+              );
+            },
+          ),
         ),
       ],
     );
   }
 
-  Widget _buildLoadMoreButton(VoidCallback onPressed, bool isLoading) {
-    return isLoading
-        ? const Center(
-            child: Padding(
-                padding: EdgeInsets.all(16.0),
-                child: CircularProgressIndicator()))
-        : Center(
-            child: TextButton(
-                onPressed: onPressed, child: const Text('Load More')));
+  // --- SKELETON LOADER ---
+  Widget _buildSkeletonList() {
+    return ListView.builder(
+      padding: const EdgeInsets.all(16),
+      itemCount: 6,
+      itemBuilder: (context, index) {
+        return Container(
+          margin: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: Theme.of(context).cardColor,
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: Row(
+            children: [
+              Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                      color: Colors.grey.withOpacity(0.1),
+                      shape: BoxShape.circle)),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                        width: 140,
+                        height: 16,
+                        decoration: BoxDecoration(
+                            color: Colors.grey.withOpacity(0.1),
+                            borderRadius: BorderRadius.circular(4))),
+                    const SizedBox(height: 8),
+                    Container(
+                        width: 80,
+                        height: 12,
+                        decoration: BoxDecoration(
+                            color: Colors.grey.withOpacity(0.1),
+                            borderRadius: BorderRadius.circular(4))),
+                  ],
+                ),
+              ),
+              Container(
+                  width: 60,
+                  height: 20,
+                  decoration: BoxDecoration(
+                      color: Colors.grey.withOpacity(0.1),
+                      borderRadius: BorderRadius.circular(4))),
+            ],
+          ),
+        );
+      },
+    );
   }
 
-  Future<void> _updateInvoiceStatus(String invoiceId, String newStatus) async {
-    await _firestore
-        .collection('invoices')
-        .doc(invoiceId)
-        .update({'status': newStatus});
-    _onFilterChanged(isInvoiceList: true);
-  }
+  // ===========================================================================
+  // === COMPONENTS & HELPERS ===
+  // ===========================================================================
 
-  Query _applyDateFilter(Query query, String filter, DateTimeRange? customRange,
-      String dateField) {
-    final now = DateTime.now();
-    DateTime startDate;
-    DateTime endDate;
-    switch (filter) {
-      case "Today":
-        startDate = DateTime(now.year, now.month, now.day);
-        return query.where(dateField, isGreaterThanOrEqualTo: startDate);
-      case "Yesterday":
-        final yesterday = now.subtract(const Duration(days: 1));
-        startDate = DateTime(yesterday.year, yesterday.month, yesterday.day);
-        endDate = startDate.add(const Duration(days: 1));
-        return query
-            .where(dateField, isGreaterThanOrEqualTo: startDate)
-            .where(dateField, isLessThan: endDate);
-      case "7 Days":
-        startDate = now.subtract(const Duration(days: 7));
-        return query.where(dateField, isGreaterThanOrEqualTo: startDate);
-      case "This Month":
-        startDate = DateTime(now.year, now.month, 1);
-        return query.where(dateField, isGreaterThanOrEqualTo: startDate);
-      case "Custom":
-        if (customRange != null) {
-          return query
-              .where(dateField, isGreaterThanOrEqualTo: customRange.start)
-              .where(dateField,
-                  isLessThanOrEqualTo:
-                      customRange.end.add(const Duration(days: 1)));
-        }
+  Widget _buildCard({required Sale sale, bool isCreateMode = false}) {
+    if (isCreateMode) {
+      return SaleCard(
+        sale: sale,
+        localizationHelper: _localizationHelper,
+        onDelete: () {},
+        onPrint: () {},
+        onEdit: () {},
+        onView: () => _handleInvoiceAction('create', sale),
+      );
     }
-    return query;
+
+    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+    final canManage = _canManage(sale);
+
+    return Stack(
+      children: [
+        SaleCard(
+          sale: sale,
+          localizationHelper: _localizationHelper,
+          onDelete: canManage ? () => _handleRefund(sale) : () {},
+          onPrint: () => _showPdfActionSheet(context, sale),
+          onEdit: canManage ? () => _handleEdit(sale) : () {},
+          onView: () => _handleView(sale),
+        ),
+        if (canManage)
+          Positioned(
+            right: 12,
+            top: 12,
+            child: InkWell(
+              onTap: () => _handleRefund(sale),
+              child: Container(
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(
+                    color: Colors.red.withOpacity(0.1), shape: BoxShape.circle),
+                child: const Icon(Ionicons.return_up_back,
+                    size: 18, color: Colors.red),
+              ),
+            ),
+          )
+      ],
+    );
   }
 
-  Future<void> _selectSaleDateRange(BuildContext context) async {
-    final picked = await showDateRangePicker(
-        context: context, firstDate: DateTime(2020), lastDate: DateTime.now());
-    if (picked != null) {
-      setState(() {
-        _addCustomDateRange = picked;
-        _addDateFilter = "Custom";
-      });
-      _onFilterChanged(isInvoiceList: false);
+  Widget _buildLoadMoreButton(
+      {required bool hasMore, required VoidCallback onPressed}) {
+    if (hasMore) {
+      return Center(
+        child: TextButton(onPressed: onPressed, child: const Text('Load More')),
+      );
     }
+    return const SizedBox(height: 80);
   }
 
   Widget _buildControlsHeader({required bool isInvoiceList}) {
+    final List<String> dateFilters = [
+      "This Month",
+      "Today",
+      "Yesterday",
+      "7 Days",
+      "This Year",
+      "Custom",
+      "All"
+    ];
+
     return Container(
       padding: const EdgeInsets.all(12.0),
       decoration: BoxDecoration(color: Theme.of(context).cardColor, boxShadow: [
@@ -674,41 +558,46 @@ class _InvoiceScreenState extends State<InvoiceScreen> {
           const SizedBox(height: 12),
           _buildFilterBar(
               title: "Date:",
-              filters: isInvoiceList
-                  ? ["All", "Today", "This Month"]
-                  : [
-                      "All",
-                      "Today",
-                      "Yesterday",
-                      "7 Days",
-                      "This Month",
-                      "Custom"
-                    ],
+              filters: dateFilters,
               selectedFilter: isInvoiceList ? _listDateFilter : _addDateFilter,
               onSelected: (filter) {
-                if (filter == "Custom" && !isInvoiceList) {
-                  _selectSaleDateRange(context);
+                if (filter == "Custom") {
+                  _selectDateRange(context, isInvoiceList);
                 } else {
-                  setState(() => isInvoiceList
-                      ? _listDateFilter = filter
-                      : _addDateFilter = filter);
+                  _updateDateFilters(filter, isInvoiceList);
                   _onFilterChanged(isInvoiceList: isInvoiceList);
                 }
               }),
           if (isInvoiceList) ...[
-            const SizedBox(height: 4),
+            const SizedBox(height: 8),
+            // FIX: Using mapped keys for status filter
             _buildFilterBar(
                 title: "Status:",
-                filters: ["All", "Paid", "Unpaid", "Partial", "Overdue"],
-                selectedFilter: _listStatusFilter,
-                onSelected: (filter) {
-                  setState(() => _listStatusFilter = filter);
-                  _onFilterChanged(isInvoiceList: true);
+                filters: _statusMap.keys.toList(),
+                selectedFilter: _getDisplayStatus(_listStatusFilter),
+                onSelected: (displayFilter) {
+                  setState(() {
+                    // Convert Display Name (Aan Bixin) -> API Value (unpaid)
+                    _listStatusFilter = _statusMap[displayFilter]!;
+                    _isLoadingPage = true; // Trigger Skeleton
+                  });
+                  // Apply Local Filter
+                  _applyLocalFilters();
+                  Future.delayed(Duration(milliseconds: 300), () {
+                    if (mounted) setState(() => _isLoadingPage = false);
+                  });
                 }),
           ]
         ],
       ),
     );
+  }
+
+  String _getDisplayStatus(String apiVal) {
+    return _statusMap.entries
+        .firstWhere((e) => e.value == apiVal,
+            orElse: () => const MapEntry('Dhamaan', 'all'))
+        .key;
   }
 
   Widget _buildFilterBar(
@@ -752,355 +641,347 @@ class _InvoiceScreenState extends State<InvoiceScreen> {
     );
   }
 
-  void _showConfirmationDialog(Sale sale) {
-    showDialog(
-        context: context,
-        builder: (BuildContext context) {
-          return AlertDialog(
-            title: Text('Generate Invoice?', style: GoogleFonts.poppins()),
-            content: Text(
-                'Generate an invoice for the sale to ${sale.customerName}?',
-                style: GoogleFonts.poppins()),
-            actions: [
-              TextButton(
-                  child: const Text('Cancel'),
-                  onPressed: () => Navigator.of(context).pop()),
-              ElevatedButton(
-                  child: const Text('Create'),
-                  onPressed: () {
-                    Navigator.of(context).pop();
-                    _handleInvoiceAction('create', sale);
-                  }),
-            ],
-          );
-        });
-  }
+  void _updateDateFilters(String filter, bool isInvoiceList) {
+    final now = DateTime.now();
+    DateTime startDate = now;
+    DateTime endDate = now;
 
-  Future<String> _getNextInvoiceNumber() async {
-    final counterRef = _firestore.collection('stores').doc(_currentStoreId);
-    return _firestore.runTransaction((transaction) async {
-      final snapshot = await transaction.get(counterRef);
-      if (!snapshot.exists || snapshot.data()?['invoiceCounter'] == null) {
-        transaction.set(
-            counterRef, {'invoiceCounter': 101}, SetOptions(merge: true));
-        return "INV-101";
+    switch (filter) {
+      case "Today":
+        startDate = DateTime(now.year, now.month, now.day);
+        endDate = startDate.copyWith(hour: 23, minute: 59);
+        break;
+      case "Yesterday":
+        final yesterday = now.subtract(const Duration(days: 1));
+        startDate = DateTime(yesterday.year, yesterday.month, yesterday.day);
+        endDate = startDate.copyWith(hour: 23, minute: 59);
+        break;
+      case "7 Days":
+        startDate = now.subtract(const Duration(days: 7));
+        endDate = now.copyWith(hour: 23, minute: 59);
+        break;
+      case "This Month":
+        startDate = DateTime(now.year, now.month, 1);
+        endDate =
+            DateTime(now.year, now.month + 1, 0).copyWith(hour: 23, minute: 59);
+        break;
+      case "This Year":
+        startDate = DateTime(now.year, 1, 1);
+        endDate = DateTime(now.year, 12, 31).copyWith(hour: 23, minute: 59);
+        break;
+      case "All":
+      default:
+        startDate = DateTime(now.year - 5, 1, 1);
+        endDate = DateTime(now.year, 12, 31).copyWith(hour: 23, minute: 59);
+        filter = "All";
+        break;
+    }
+
+    setState(() {
+      if (isInvoiceList) {
+        _listDateFilter = filter;
+        _listStartDate = startDate;
+        _listEndDate = endDate;
+      } else {
+        _addDateFilter = filter;
+        _addStartDate = startDate;
+        _addEndDate = endDate;
       }
-      final newNumber = (snapshot.data()!['invoiceCounter'] as int) + 1;
-      transaction.update(counterRef, {'invoiceCounter': newNumber});
-      return "INV-$newNumber";
     });
   }
 
-  Future<Invoice?> _createInvoiceFromSale(Sale sale) async {
-    if (_currentStoreId.isEmpty) return null;
-    try {
-      String initialStatus;
-      switch (sale.paymentType) {
-        case 'dhamaan':
-          initialStatus = 'Paid';
-          break;
-        case 'badh':
-          initialStatus = 'Partial';
-          break;
-        case 'waxba':
-          initialStatus = 'Unpaid';
-          break;
-        default:
-          initialStatus = 'Unpaid';
-      }
+  Future<void> _selectDateRange(
+      BuildContext context, bool isInvoiceList) async {
+    final initialStart = isInvoiceList ? _listStartDate : _addStartDate;
+    final initialEnd = isInvoiceList ? _listEndDate : _addEndDate;
 
-      String invoiceNumber = await _getNextInvoiceNumber();
-      final invoiceRef = _firestore.collection('invoices').doc();
+    final picked = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now(),
+      initialDateRange: DateTimeRange(start: initialStart, end: initialEnd),
+      builder: (context, child) {
+        return Theme(
+          data: Theme.of(context).copyWith(
+            colorScheme: ColorScheme.light(
+              primary: Theme.of(context).primaryColor,
+              onPrimary: Colors.white,
+              surface: Colors.white,
+              onSurface: Colors.black,
+            ),
+          ),
+          child: child!,
+        );
+      },
+    );
 
-      await invoiceRef.set({
-        'invoiceNumber': invoiceNumber,
-        'saleIds': [sale.id],
-        'customerName': sale.customerName,
-        'customerPhone': sale.customerPhone,
-        'invoiceDate': Timestamp.now(),
-        'totalAmount': sale.totalAmount,
-        'currency': sale.currency,
-        'storeId': _currentStoreId,
-        'documentType': 'INVOICE',
-        'status': initialStatus,
+    if (picked != null) {
+      setState(() {
+        if (isInvoiceList) {
+          _listStartDate = picked.start;
+          _listEndDate = picked.end;
+          _listDateFilter = "Custom";
+        } else {
+          _addStartDate = picked.start;
+          _addEndDate = picked.end;
+          _addDateFilter = "Custom";
+        }
       });
-
-      final doc = await invoiceRef.get();
-      return Invoice.fromFirestore(doc);
-    } catch (e) {
-      return null;
+      _onFilterChanged(isInvoiceList: isInvoiceList);
     }
   }
-}
 
-class _StatusInfo {
-  final String label;
-  final Color color;
-  final IconData icon;
-  _StatusInfo(this.label, this.color, this.icon);
-}
-
-_StatusInfo _getInvoiceStatusInfo(Invoice invoice) {
-  bool isOverdue =
-      DateTime.now().difference(invoice.invoiceDate.toDate()).inDays > 60;
-
-  if ((invoice.status == 'Unpaid' || invoice.status == 'Partial') &&
-      isOverdue) {
-    return _StatusInfo(
-        'Overdue', Colors.red.shade800, Ionicons.alert_circle_outline);
+  bool _canManage(Sale sale) {
+    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+    final user = authProvider.user;
+    if (user == null) return false;
+    if (user.role == 'admin') return true;
+    return true;
   }
 
-  switch (invoice.status) {
-    case 'Paid':
-      return _StatusInfo(
-          'Paid', Colors.green.shade600, Ionicons.checkmark_circle_outline);
-    case 'Partial':
-      return _StatusInfo(
-          'Partial', Colors.blue.shade600, Ionicons.pie_chart_outline);
-    case 'Unpaid':
-      return _StatusInfo(
-          'Unpaid', Colors.orange.shade700, Ionicons.hourglass_outline);
-    default:
-      return _StatusInfo(
-          invoice.status, Colors.grey.shade600, Ionicons.help_circle_outline);
-  }
-}
-
-class _InvoiceListCard extends StatelessWidget {
-  final Invoice invoice;
-  final String Function(double, String) onFormatCurrency;
-  final Function(String) onActionSelected;
-
-  const _InvoiceListCard(
-      {required this.invoice,
-      required this.onFormatCurrency,
-      required this.onActionSelected});
-
-  @override
-  Widget build(BuildContext context) {
-    final statusInfo = _getInvoiceStatusInfo(invoice);
-
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 8.0),
-      elevation: 3,
-      shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: statusInfo.color.withOpacity(0.3))),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => onActionSelected('view'),
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 8, 12),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  CircleAvatar(
-                      backgroundColor: statusInfo.color.withOpacity(0.15),
-                      radius: 24,
-                      child: Icon(statusInfo.icon,
-                          color: statusInfo.color, size: 24)),
-                  const SizedBox(width: 12),
-                  Expanded(
-                      child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(invoice.customerName,
-                          style: GoogleFonts.poppins(
-                              fontWeight: FontWeight.bold, fontSize: 17),
-                          overflow: TextOverflow.ellipsis),
-                      const SizedBox(height: 4),
-                      Text(invoice.invoiceNumber,
-                          style: GoogleFonts.poppins(
-                              color: Colors.grey.shade700,
-                              fontSize: 14,
-                              fontWeight: FontWeight.w500)),
-                      const SizedBox(height: 2),
-                      Text(
-                          'Issued: ${DateFormat('dd MMM, yyyy').format(invoice.invoiceDate.toDate())}',
-                          style: GoogleFonts.poppins(
-                              color: Colors.grey.shade600, fontSize: 13)),
-                    ],
-                  )),
-                  PopupMenuButton<String>(
-                    onSelected: onActionSelected,
-                    itemBuilder: (BuildContext context) =>
-                        <PopupMenuEntry<String>>[
-                      const PopupMenuItem<String>(
-                          value: 'view',
-                          child: Row(children: [
-                            Icon(Ionicons.eye_outline, size: 20),
-                            SizedBox(width: 10),
-                            Text('View')
-                          ])),
-                      const PopupMenuItem<String>(
-                          value: 'download',
-                          child: Row(children: [
-                            Icon(Ionicons.download_outline, size: 20),
-                            SizedBox(width: 10),
-                            Text('Download')
-                          ])),
-                      const PopupMenuItem<String>(
-                          value: 'share',
-                          child: Row(children: [
-                            Icon(Ionicons.share_social_outline, size: 20),
-                            SizedBox(width: 10),
-                            Text('Share')
-                          ])),
-                      const PopupMenuDivider(),
-                      if (invoice.status != 'Paid')
-                        const PopupMenuItem<String>(
-                            value: 'mark_paid',
-                            child: Row(children: [
-                              Icon(Ionicons.checkmark_done_outline,
-                                  size: 20, color: Colors.green),
-                              SizedBox(width: 10),
-                              Text('Mark as Paid')
-                            ])),
-                      if (invoice.status == 'Paid')
-                        const PopupMenuItem<String>(
-                            value: 'mark_unpaid',
-                            child: Row(children: [
-                              Icon(Ionicons.close_outline,
-                                  size: 20, color: Colors.red),
-                              SizedBox(width: 10),
-                              Text('Mark as Unpaid')
-                            ])),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            const Divider(height: 1, indent: 16, endIndent: 16),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(onFormatCurrency(invoice.totalAmount, invoice.currency),
-                      style: GoogleFonts.poppins(
-                          fontWeight: FontWeight.bold, fontSize: 18)),
-                  Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 6),
-                      decoration: BoxDecoration(
-                          color: statusInfo.color.withOpacity(0.15),
-                          borderRadius: BorderRadius.circular(20)),
-                      child: Text(statusInfo.label,
-                          style: GoogleFonts.poppins(
-                              fontWeight: FontWeight.w600,
-                              color: statusInfo.color,
-                              fontSize: 12))),
-                ],
-              ),
-            ),
-          ],
-        ),
+  Future<void> _handleEdit(Sale sale) async {
+    if (!_canManage(sale)) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text("Access Denied: You cannot edit this sale."),
+          backgroundColor: Colors.red));
+      return;
+    }
+    final result = await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => EditSalePage(sale: sale, apiService: _apiService),
       ),
     );
+    if (result == true) {
+      _fetchInvoiceList(page: 1, isRefresh: true);
+    }
   }
-}
 
-void _showSaleDetailsDialog(BuildContext context, Sale sale) {
-  showDialog(
+  Future<void> _handleRefund(Sale sale) async {
+    if (!_canManage(sale)) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text("Access Denied: You cannot refund this sale."),
+          backgroundColor: Colors.red));
+      return;
+    }
+    final confirm = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
-            title: Text('Faahfaahinta iibka', style: GoogleFonts.poppins()),
-            content: SingleChildScrollView(
-              child: ListBody(
-                children: <Widget>[
-                  Text('Customer: ${sale.customerName}',
-                      style: GoogleFonts.poppins()),
-                  Text('Phone: ${sale.customerPhone ?? 'N/A'}',
-                      style: GoogleFonts.poppins()),
-                  const Divider(),
-                  ...sale.items.map((item) => Text(
-                      '${item.quantity.toInt()}x ${item.productName}',
-                      style: GoogleFonts.poppins())),
-                  const Divider(),
-                  Text('Total: ${sale.totalAmount}',
-                      style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
-                  Text('Paid: ${sale.amountPaid ?? 0.0}',
-                      style: GoogleFonts.poppins()),
-                  Text('Due: ${sale.debtAmount ?? 0.0}',
-                      style: GoogleFonts.poppins()),
-                  Text(
-                      'Date: ${DateFormat('dd MMM yyyy').format(sale.createdAt.toDate())}',
-                      style: GoogleFonts.poppins()),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                  child: const Text('Close'),
-                  onPressed: () => Navigator.of(context).pop())
-            ],
-          ));
-}
+      builder: (ctx) => AlertDialog(
+        title: const Text("Confirm Refund"),
+        content: const Text(
+            "Are you sure you want to refund this sale? This will void the invoice and adjust stocks if configured."),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text("Cancel")),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.red, foregroundColor: Colors.white),
+            child: const Text("Refund Sale"),
+          ),
+        ],
+      ),
+    );
 
-class _SaleListCard extends StatelessWidget {
-  final Sale sale;
-  final String Function(double, String) onFormatCurrency;
-  final VoidCallback onAddInvoice;
-  final VoidCallback onViewSale;
+    if (confirm == true) {
+      try {
+        await _apiService.voidSale(sale.id);
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text("Sale refunded successfully."),
+            backgroundColor: Colors.green));
+        _fetchInvoiceList(page: 1, isRefresh: true);
+      } catch (e) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text("Error refunding sale: $e"),
+            backgroundColor: Colors.red));
+      }
+    }
+  }
 
-  const _SaleListCard(
-      {required this.sale,
-      required this.onFormatCurrency,
-      required this.onAddInvoice,
-      required this.onViewSale});
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 6.0),
-      child: Padding(
-        padding: const EdgeInsets.all(12.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-              Expanded(
-                  child: Text(sale.customerName,
-                      style: GoogleFonts.poppins(
-                          fontWeight: FontWeight.bold, fontSize: 16))),
-              Text(onFormatCurrency(sale.totalAmount, sale.currency),
-                  style: GoogleFonts.poppins(
-                      fontWeight: FontWeight.bold, fontSize: 16)),
-            ]),
-            const Divider(height: 16),
-            Text.rich(TextSpan(children: [
-              TextSpan(
-                  text: 'Product: ',
-                  style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
-              TextSpan(text: sale.items.map((e) => e.productName).join(', '))
-            ])),
-            Text.rich(TextSpan(children: [
-              TextSpan(
-                  text: 'Phone: ',
-                  style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
-              TextSpan(text: sale.customerPhone ?? 'N/A')
-            ])),
-            Text(DateFormat('dd MMM yyyy').format(sale.createdAt.toDate()),
-                style: GoogleFonts.poppins(
-                    color: Colors.grey.shade600, fontSize: 12)),
-            const SizedBox(height: 8),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                TextButton(
-                    onPressed: onViewSale, child: const Text('View Sale')),
-                const SizedBox(width: 8),
-                ElevatedButton.icon(
-                    onPressed: onAddInvoice,
-                    icon: const Icon(Ionicons.add, size: 16),
-                    label: const Text('Add Invoice'))
-              ],
-            )
-          ],
+  void _handleView(Sale sale) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => ViewSaleDetailsPage(
+          sale: sale,
+          localizationHelper: _localizationHelper,
+          onPrint: () => _showPdfActionSheet(context, sale),
         ),
       ),
     );
+  }
+
+  void _showPdfActionSheet(BuildContext context, Sale sale) {
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (ctx) {
+        return Container(
+          padding: const EdgeInsets.symmetric(vertical: 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text("Invoice Options",
+                  style: GoogleFonts.poppins(
+                      fontWeight: FontWeight.bold, fontSize: 18)),
+              const SizedBox(height: 10),
+              ListTile(
+                leading: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                        color: Colors.blue.withOpacity(0.1),
+                        borderRadius: BorderRadius.circular(8)),
+                    child:
+                        const Icon(Ionicons.eye_outline, color: Colors.blue)),
+                title: Text("View PDF", style: GoogleFonts.poppins()),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _handleInvoiceAction('view', sale);
+                },
+              ),
+              ListTile(
+                leading: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                        color: Colors.green.withOpacity(0.1),
+                        borderRadius: BorderRadius.circular(8)),
+                    child: const Icon(Ionicons.download_outline,
+                        color: Colors.green)),
+                title: Text("Download PDF", style: GoogleFonts.poppins()),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _handleInvoiceAction('download', sale);
+                },
+              ),
+              ListTile(
+                leading: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                        color: Colors.orange.withOpacity(0.1),
+                        borderRadius: BorderRadius.circular(8)),
+                    child: const Icon(Ionicons.share_social_outline,
+                        color: Colors.orange)),
+                title: Text("Share PDF", style: GoogleFonts.poppins()),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _handleInvoiceAction('share', sale);
+                },
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _handleInvoiceAction(String action, Sale sale) async {
+    showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (BuildContext context) =>
+            const Center(child: CircularProgressIndicator()));
+    try {
+      final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+      if (_storeDetails.isEmpty || _storeSettings.currencies.isEmpty)
+        await _fetchSettingsAndDetails();
+      final Map<String, dynamic> pdfStoreData =
+          Map<String, dynamic>.from(_storeDetails);
+      if (_storeSettings.logoUrl != null)
+        pdfStoreData['logoUrl'] = _storeSettings.logoUrl;
+      String storeName =
+          pdfStoreData['storeName'] ?? pdfStoreData['name'] ?? '';
+      if (storeName.isEmpty) storeName = authProvider.user?.name ?? 'My Store';
+      pdfStoreData['storeName'] = storeName;
+      String custPhone = sale.customerPhone ?? '';
+      String custAddr = '';
+      if (sale.customerId != null && sale.customerId!.isNotEmpty) {
+        try {
+          final custDoc = await FirebaseFirestore.instance
+              .collection('customers')
+              .doc(sale.customerId)
+              .get();
+          if (custDoc.exists) {
+            final data = custDoc.data();
+            if (custPhone.isEmpty || custPhone == 'N/A')
+              custPhone = data?['phone'] ?? '';
+            custAddr = data?['address'] ?? '';
+          }
+        } catch (e) {
+          print("Could not fetch customer details: $e");
+        }
+      }
+      final Map<String, dynamic> saleDataMap = {
+        'invoiceId': sale.id.substring(0, 8).toUpperCase(),
+        'createdAt': sale.createdAt.toDate().toIso8601String(),
+        'customerName': sale.customerName,
+        'customerPhone': custPhone,
+        'customerAddress': custAddr,
+        'invoiceCurrency': sale.currency,
+        'totalAmount': sale.totalAmount,
+        'totalPaid': sale.amountPaid,
+        'debtAmount': sale.debtAmount,
+        'items': sale.items
+            .map((item) => {
+                  'productName': item.productName,
+                  'quantity': item.quantity,
+                  'pricePerUnit': item.pricePerUnit,
+                  'subtotal': item.itemTotal
+                })
+            .toList(),
+      };
+      final Uint8List pdfBytes = await PdfTemplates.generateInvoice(
+        saleData: saleDataMap,
+        store: pdfStoreData,
+        planId: authProvider.subscriptionPlanId ?? 'trial',
+        templatePreference: _storeSettings.invoiceTemplate,
+      );
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      switch (action) {
+        case 'view':
+        case 'create':
+          await Navigator.of(context).push(MaterialPageRoute(
+              builder: (context) => Scaffold(
+                  appBar: AppBar(
+                      title: Text('Invoice Preview',
+                          style: GoogleFonts.poppins(color: Colors.white)),
+                      foregroundColor: Colors.white,
+                      backgroundColor: Theme.of(context).primaryColor),
+                  body: PdfPreview(
+                      build: (format) => pdfBytes,
+                      allowSharing: true,
+                      allowPrinting: true,
+                      canChangePageFormat: false,
+                      canDebug: false))));
+          if (action == 'create') {
+            setState(() => _isAddingNewInvoice = false);
+            _onFilterChanged(isInvoiceList: true);
+          }
+          break;
+        case 'share':
+          await Printing.sharePdf(
+              bytes: pdfBytes,
+              filename: 'invoice_${sale.id.substring(0, 6)}.pdf');
+          break;
+        case 'download':
+          await FileSaver.instance.saveFile(
+              name: 'invoice_${sale.id.substring(0, 6)}.pdf',
+              bytes: pdfBytes,
+              mimeType: MimeType.pdf);
+          if (mounted)
+            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                content: Text('Invoice downloaded successfully.'),
+                backgroundColor: Colors.green));
+          break;
+      }
+    } catch (e) {
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('Error generating PDF: ${e.toString()}'),
+            backgroundColor: Colors.red));
+    }
   }
 }

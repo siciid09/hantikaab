@@ -1,3 +1,5 @@
+// lib/app/screens/activitylog.dart
+
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -5,7 +7,10 @@ import 'package:hantikaab/app/auth/authprovider.dart';
 import 'package:intl/intl.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:provider/provider.dart';
-import 'package:provider/provider.dart';
+
+// --- ADDED: ApiService and its models ---
+import 'package:hantikaab/app/services/api_service.dart';
+import 'package:hantikaab/app/screens/teamusers.dart' show TeamMember;
 
 // =========================================================================
 // == DATA MODELS
@@ -27,105 +32,33 @@ class ActivityLog {
     required this.timestamp,
   });
 
-  factory ActivityLog.fromFirestore(DocumentSnapshot doc) {
-    Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
+  factory ActivityLog.fromJson(Map<String, dynamic> json) {
     return ActivityLog(
-      id: doc.id,
-      description: data['description'] ?? 'No description',
-      userName: data['userName'] ?? 'Unknown User',
-      userId: data['userId'] ?? '',
-      timestamp: data['timestamp'] ?? Timestamp.now(),
+      id: json['id'] ?? '',
+      description: json['description'] ?? 'No description',
+      userName: json['userName'] ?? 'Unknown User',
+      userId: json['userId'] ?? '',
+      timestamp: _timestampFromJson(json['timestamp']),
     );
   }
 }
 
-/// Model for a team member (used for the filter dropdown).
-class TeamMember {
-  final String id;
-  final String name;
-
-  TeamMember({required this.id, required this.name});
-
-  factory TeamMember.fromFirestore(DocumentSnapshot doc) {
-    Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
-    return TeamMember(
-      id: doc.id,
-      name: data['name'] ?? 'Unnamed User',
-    );
+// --- HELPER: Parses Timestamps from API ---
+Timestamp _timestampFromJson(dynamic json) {
+  if (json is Timestamp) {
+    return json;
   }
-}
-
-// =========================================================================
-// == FIREBASE SERVICES
-// =========================================================================
-
-/// Service to handle fetching team members.
-class TeamService {
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
-  final String storeId;
-
-  TeamService({required this.storeId});
-
-  Stream<List<TeamMember>> getTeamMembers() {
-    if (storeId.isEmpty) return Stream.value([]);
-    return _firestore
-        .collection('users')
-        .where('storeId', isEqualTo: storeId)
-        .snapshots()
-        .map((snapshot) =>
-            snapshot.docs.map((doc) => TeamMember.fromFirestore(doc)).toList());
+  if (json is String) {
+    try {
+      return Timestamp.fromDate(DateTime.parse(json));
+    } catch (e) {
+      return Timestamp.now();
+    }
   }
-}
-
-/// Service to handle fetching activity logs with filtering and pagination.
-class ActivityService {
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
-  final String storeId;
-
-  ActivityService({required this.storeId});
-
-  Future<Map<String, dynamic>> getActivities({
-    int limit = 20,
-    DocumentSnapshot? startAfter,
-    String? filterByUserId,
-    DateTimeRange? dateRange,
-  }) async {
-    if (storeId.isEmpty) {
-      return {'activities': [], 'lastDoc': null};
-    }
-
-    Query query = _firestore
-        .collection('activities')
-        .where('storeId', isEqualTo: storeId)
-        .orderBy('timestamp', descending: true);
-
-    // Apply user filter if one is selected
-    if (filterByUserId != null) {
-      query = query.where('userId', isEqualTo: filterByUserId);
-    }
-
-    // Apply date range filter if one is selected
-    if (dateRange != null) {
-      query = query
-          .where('timestamp', isGreaterThanOrEqualTo: dateRange.start)
-          .where('timestamp', isLessThanOrEqualTo: dateRange.end);
-    }
-
-    if (startAfter != null) {
-      query = query.startAfterDocument(startAfter);
-    }
-
-    query = query.limit(limit);
-
-    final snapshot = await query.get();
-    final activities =
-        snapshot.docs.map((doc) => ActivityLog.fromFirestore(doc)).toList();
-
-    return {
-      'activities': activities,
-      'lastDoc': snapshot.docs.isNotEmpty ? snapshot.docs.last : null,
-    };
+  if (json is Map && json.containsKey('_seconds')) {
+    return Timestamp(json['_seconds'], json['_nanoseconds'] ?? 0);
   }
+  return Timestamp.now();
 }
 
 // =========================================================================
@@ -139,15 +72,10 @@ class ActivityLogScreen extends StatefulWidget {
 }
 
 class _ActivityLogScreenState extends State<ActivityLogScreen> {
-  late ActivityService _activityService;
-  late TeamService _teamService;
-  Stream<List<TeamMember>>? _teamMembersStream;
+  late ApiService _apiService;
+  late Future<HRPageData> _teamMembersFuture;
+  late Future<List<ActivityLog>> _logsFuture;
 
-  List<ActivityLog> _activities = [];
-  final ScrollController _scrollController = ScrollController();
-  bool _isLoading = false;
-  bool _hasMore = true;
-  DocumentSnapshot? _lastDoc;
   String? _errorMessage;
 
   // Filter state variables
@@ -157,14 +85,19 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
   @override
   void initState() {
     super.initState();
-    _scrollController.addListener(() {
-      if (_scrollController.position.pixels >=
-              _scrollController.position.maxScrollExtent * 0.9 &&
-          _hasMore &&
-          !_isLoading) {
-        _fetchActivities();
-      }
-    });
+
+    // --- FIX START ---
+    // Initialize the date filter to the last 30 days.
+    // This prevents the API from receiving null dates and returning empty lists.
+    _dateFilter = DateTimeRange(
+      start: DateTime.now().subtract(const Duration(days: 30)),
+      end: DateTime.now(),
+    );
+    // --- FIX END ---
+
+    // Initialize with empty futures to avoid null errors before dependency injection
+    _teamMembersFuture = Future.value(HRPageData(employees: []));
+    _logsFuture = Future.value([]);
   }
 
   @override
@@ -174,74 +107,32 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
     final storeId = authProvider.storeId ?? '';
 
     if (storeId.isNotEmpty) {
-      _activityService = ActivityService(storeId: storeId);
-      _teamService = TeamService(storeId: storeId);
-      _teamMembersStream = _teamService.getTeamMembers();
-      _fetchActivities(isInitial: true);
+      _apiService = Provider.of<ApiService>(context, listen: false);
+      _teamMembersFuture = _apiService.getTeamMembers();
+      _fetchActivities();
     } else {
       setState(() {
-        _isLoading = false;
         _errorMessage = "Could not identify your store. Please log in again.";
       });
     }
   }
 
-  @override
-  void dispose() {
-    _scrollController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _fetchActivities({bool isInitial = false}) async {
-    if (_isLoading) return;
+  /// Refreshes the activity log based on current filters.
+  Future<void> _fetchActivities() async {
     setState(() {
-      _isLoading = true;
-      if (isInitial) _errorMessage = null;
-    });
-
-    if (isInitial) {
-      _activities = [];
-      _lastDoc = null;
-      _hasMore = true;
-    }
-
-    try {
-      final result = await _activityService.getActivities(
-        startAfter: _lastDoc,
-        filterByUserId: _selectedUser?.id,
-        dateRange: _dateFilter,
+      _errorMessage = null;
+      // Fetch logs using ApiService and pass the filters
+      _logsFuture = _apiService.getActivityLogs(
+        userId: _selectedUser?.id,
+        startDate: _dateFilter?.start,
+        endDate: _dateFilter?.end,
       );
-
-      final List<ActivityLog> fetchedActivities = result['activities'];
-      if (mounted) {
-        setState(() {
-          _activities.addAll(fetchedActivities);
-          _lastDoc = result['lastDoc'];
-          if (fetchedActivities.length < 20) {
-            _hasMore = false;
-          }
-        });
-      }
-    } catch (e) {
-      // This will print the detailed error to the console, including the
-      // link to create a Firestore index if that's the problem.
-      print("Error fetching activities: $e");
-      if (mounted) {
-        setState(() {
-          _errorMessage =
-              "An error occurred. Please check your connection or app's debug console for details.";
-        });
-      }
-    } finally {
-      // This block ensures the loading indicator is always turned off.
-      if (mounted) {
-        setState(() => _isLoading = false);
-      }
-    }
+    });
   }
 
+  /// Called when a filter is changed.
   void _onFilterChanged() {
-    _fetchActivities(isInitial: true);
+    _fetchActivities();
   }
 
   @override
@@ -252,17 +143,24 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
       ),
       body: Column(
         children: [
-          // Use a StreamBuilder for the filters to react to user list changes
-          StreamBuilder<List<TeamMember>>(
-            stream: _teamMembersStream,
+          // User Filter Section
+          FutureBuilder<HRPageData>(
+            future: _teamMembersFuture,
             builder: (context, snapshot) {
-              final users = snapshot.data ?? [];
+              final users = snapshot.data?.employees ?? [];
               final isLoadingUsers =
                   snapshot.connectionState == ConnectionState.waiting;
               return _buildFilterSection(users, isLoadingUsers);
             },
           ),
-          Expanded(child: _buildActivityList()),
+
+          // Logs List
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: _fetchActivities,
+              child: _buildActivityList(),
+            ),
+          ),
         ],
       ),
     );
@@ -279,6 +177,7 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
           const SizedBox(width: 12),
           IconButton(
             icon: const Icon(Ionicons.calendar_outline),
+            tooltip: "Filter by Date",
             onPressed: () async {
               final picked = await showDateRangePicker(
                 context: context,
@@ -292,11 +191,20 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
               }
             },
           ),
+          // Clear Date Filter Button (Only shows if filter is active)
           if (_dateFilter != null)
             IconButton(
               icon: const Icon(Ionicons.close, color: Colors.red),
+              tooltip: "Clear Date Filter",
               onPressed: () {
-                setState(() => _dateFilter = null);
+                // When clearing, we can either set to null or reset to defaults.
+                // Resetting to default (30 days) is usually safer for UX.
+                setState(() {
+                  _dateFilter = DateTimeRange(
+                    start: DateTime.now().subtract(const Duration(days: 30)),
+                    end: DateTime.now(),
+                  );
+                });
                 _onFilterChanged();
               },
             ),
@@ -348,62 +256,86 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
   }
 
   Widget _buildActivityList() {
-    if (_isLoading && _activities.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
-    }
-
     if (_errorMessage != null) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(16.0),
           child: Text(_errorMessage!,
               textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.red, fontSize: 16)),
+              style: const TextStyle(color: Colors.red, fontSize: 16)),
         ),
       );
     }
 
-    if (_activities.isEmpty) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Icon(Ionicons.file_tray_outline,
-                size: 60, color: Colors.grey),
-            const SizedBox(height: 16),
-            Text(
-              "No Activity Found",
-              style: GoogleFonts.poppins(
-                  fontSize: 18, fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              "Try adjusting the filters or check back later.",
-              style: GoogleFonts.poppins(color: Colors.grey.shade600),
-            ),
-          ],
-        ),
-      );
-    }
+    return FutureBuilder<List<ActivityLog>>(
+      future: _logsFuture,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const Center(child: CircularProgressIndicator());
+        }
 
-    return ListView.builder(
-      controller: _scrollController,
-      itemCount: _activities.length + (_hasMore ? 1 : 0),
-      itemBuilder: (context, index) {
-        if (index == _activities.length) {
-          return const Padding(
-            padding: EdgeInsets.all(16.0),
-            child: Center(child: CircularProgressIndicator()),
+        if (snapshot.hasError) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(16.0),
+              child: Text(
+                  "Error: ${snapshot.error}\n\n(This can happen if a Firestore Index is missing. Check your API logs.)",
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.red, fontSize: 16)),
+            ),
           );
         }
-        final activity = _activities[index];
-        return ListTile(
-          leading: CircleAvatar(
-            child: Icon(_getActivityIcon(activity.description)),
-          ),
-          title: Text(activity.description),
-          subtitle: Text(
-              '${activity.userName} • ${DateFormat.yMMMd().add_jm().format(activity.timestamp.toDate())}'),
+
+        final activities = snapshot.data ?? [];
+
+        if (activities.isEmpty) {
+          return Center(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(Ionicons.file_tray_outline,
+                    size: 60, color: Colors.grey),
+                const SizedBox(height: 16),
+                Text(
+                  "No Activity Found",
+                  style: GoogleFonts.poppins(
+                      fontSize: 18, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  "Try adjusting the date filters or perform an action.",
+                  textAlign: TextAlign.center,
+                  style: GoogleFonts.poppins(color: Colors.grey.shade600),
+                ),
+              ],
+            ),
+          );
+        }
+
+        return ListView.separated(
+          itemCount: activities.length,
+          separatorBuilder: (context, index) => const Divider(height: 1),
+          itemBuilder: (context, index) {
+            final activity = activities[index];
+            return ListTile(
+              leading: CircleAvatar(
+                backgroundColor: Colors.blue.shade50,
+                child: Icon(
+                  _getActivityIcon(activity.description),
+                  color: Colors.blue.shade800,
+                  size: 20,
+                ),
+              ),
+              title: Text(
+                activity.description,
+                style: GoogleFonts.poppins(fontWeight: FontWeight.w500),
+              ),
+              subtitle: Text(
+                '${activity.userName} • ${DateFormat.yMMMd().add_jm().format(activity.timestamp.toDate())}',
+                style: GoogleFonts.poppins(fontSize: 12),
+              ),
+            );
+          },
         );
       },
     );

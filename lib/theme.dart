@@ -3,119 +3,141 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
-// --- NEW: ThemeProvider Class ---
-// This class manages the state of the theme (light/dark mode).
+// This ThemeProvider class you wrote is correct. No changes needed here.
 class ThemeProvider with ChangeNotifier {
   bool _isDarkMode = false;
   bool get isDarkMode => _isDarkMode;
 
   void toggleTheme() {
     _isDarkMode = !_isDarkMode;
-    notifyListeners(); // This tells the app to rebuild with the new theme
+    notifyListeners();
   }
 
-  void setThemeColor(Color color) {}
-
-  void setTheme(bool isDarkMode) {}
+  void setTheme(bool isDark) {
+    if (_isDarkMode != isDark) {
+      _isDarkMode = isDark;
+      notifyListeners();
+    }
+  }
 }
 
-// This file centralizes all the styling for the entire application.
+//
+// --- THIS IS THE PART YOU NEED TO FIX ---
+//
 class AppTheme {
-  // --- COLORS ---
-  static const Color primaryColor = Color(0xFF0b65dd);
-  static const Color accentColor = Color(0xFFFFC107);
-  static const Color lightScaffoldBg = Color(0xFFF7F8FC);
-  static const Color darkScaffoldBg = Color(0xFF121212);
-  static const Color lightCardColor = Colors.white;
-  static const Color darkCardColor = Color(0xFF1E1E1E);
+  static const Color primaryColor = Color(0xFF0b65dd); // Your primary blue
 
-  // --- LIGHT THEME ---
-  static ThemeData get lightTheme {
-    return ThemeData(
-      useMaterial3: true,
-      brightness: Brightness.light,
-      primaryColor: primaryColor,
-      scaffoldBackgroundColor: lightScaffoldBg,
-      cardColor: lightCardColor,
-      colorScheme: const ColorScheme.light(
-        primary: primaryColor,
-        secondary: accentColor,
-        surface: lightCardColor,
-        background: lightScaffoldBg,
-        error: Colors.redAccent,
-      ),
-      textTheme: GoogleFonts.poppinsTextTheme(ThemeData.light().textTheme),
-      appBarTheme: AppBarTheme(
-        backgroundColor: lightScaffoldBg,
-        elevation: 0,
-        iconTheme: const IconThemeData(color: Colors.black54),
-        titleTextStyle: GoogleFonts.poppins(
-          color: Colors.black87,
-          fontSize: 20,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-      bottomAppBarTheme: const BottomAppBarTheme(
+  static final ThemeData lightTheme = ThemeData(
+    brightness: Brightness.light,
+    primaryColor: primaryColor,
+    scaffoldBackgroundColor: const Color(0xFFF7F8FC),
+    colorScheme: ColorScheme.light(
+      primary: primaryColor,
+      secondary: Colors.amber,
+      background: const Color(0xFFF7F8FC),
+      surface: Colors.white,
+      error: Colors.red.shade700,
+    ),
+    appBarTheme: AppBarTheme(
+      elevation: 0,
+      backgroundColor: primaryColor,
+      foregroundColor: Colors.white,
+      titleTextStyle: GoogleFonts.poppins(
         color: Colors.white,
-        elevation: 8.0,
+        fontSize: 20,
+        fontWeight: FontWeight.w600,
       ),
-      elevatedButtonTheme: ElevatedButtonThemeData(
-        style: ElevatedButton.styleFrom(
-          backgroundColor: primaryColor,
-          foregroundColor: Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-          padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 24),
-          textStyle: GoogleFonts.poppins(fontWeight: FontWeight.w600),
-        ),
-      ),
-    );
-  }
+    ),
 
-  // --- DARK THEME ---
-  static ThemeData get darkTheme {
-    return ThemeData(
-      useMaterial3: true,
-      brightness: Brightness.dark,
-      primaryColor: primaryColor,
-      scaffoldBackgroundColor: darkScaffoldBg,
-      cardColor: darkCardColor,
-      colorScheme: const ColorScheme.dark(
-        primary: primaryColor,
-        secondary: accentColor,
-        surface: darkCardColor,
-        background: darkScaffoldBg,
-        error: Colors.red,
+    // <-- FIX: Wrap CardTheme in CardThemeData()
+    cardTheme: CardThemeData(
+      elevation: 1,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
       ),
-      textTheme: GoogleFonts.poppinsTextTheme(ThemeData.dark().textTheme)
-          .apply(bodyColor: Colors.white70, displayColor: Colors.white),
-      appBarTheme: AppBarTheme(
-        backgroundColor: darkScaffoldBg,
-        elevation: 0,
-        iconTheme: const IconThemeData(color: Colors.white70),
-        titleTextStyle: GoogleFonts.poppins(
-          color: Colors.white,
-          fontSize: 20,
-          fontWeight: FontWeight.w600,
+      color: Colors.white,
+    ),
+
+    inputDecorationTheme: InputDecorationTheme(
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: Colors.grey),
+      ),
+      filled: true,
+      fillColor: Colors.white,
+    ),
+
+    // <-- FIX: Wrap style in ElevatedButtonThemeData()
+    elevatedButtonTheme: ElevatedButtonThemeData(
+      style: ElevatedButton.styleFrom(
+        backgroundColor: primaryColor,
+        foregroundColor: Colors.white,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
         ),
+        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 24),
+        textStyle: GoogleFonts.poppins(fontWeight: FontWeight.w600),
       ),
-      bottomAppBarTheme: BottomAppBarTheme(
-        color: darkCardColor,
-        elevation: 8.0,
+    ),
+
+    textTheme: GoogleFonts.poppinsTextTheme(),
+  );
+
+  static final ThemeData darkTheme = ThemeData(
+    brightness: Brightness.dark,
+    primaryColor: primaryColor,
+    scaffoldBackgroundColor: const Color(0xFF121212),
+    colorScheme: ColorScheme.dark(
+      primary: primaryColor,
+      secondary: Colors.amber,
+      background: const Color(0xFF121212),
+      surface: const Color(0xFF1E1E1E),
+      error: Colors.red.shade400,
+    ),
+    appBarTheme: AppBarTheme(
+      elevation: 0,
+      backgroundColor: const Color(0xFF1E1E1E),
+      foregroundColor: Colors.white,
+      titleTextStyle: GoogleFonts.poppins(
+        color: Colors.white,
+        fontSize: 20,
+        fontWeight: FontWeight.w600,
       ),
-      elevatedButtonTheme: ElevatedButtonThemeData(
-        style: ElevatedButton.styleFrom(
-          backgroundColor: primaryColor,
-          foregroundColor: Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-          padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 24),
-          textStyle: GoogleFonts.poppins(fontWeight: FontWeight.w600),
+    ),
+
+    // <-- FIX: Wrap CardTheme in CardThemeData()
+    cardTheme: CardThemeData(
+      elevation: 1,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+      ),
+      color: const Color(0xFF1E1E1E),
+    ),
+
+    inputDecorationTheme: InputDecorationTheme(
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: Colors.grey),
+      ),
+      filled: true,
+      fillColor: const Color(0xFF2A2A2A),
+    ),
+
+    // <-- FIX: Wrap style in ElevatedButtonThemeData()
+    elevatedButtonTheme: ElevatedButtonThemeData(
+      style: ElevatedButton.styleFrom(
+        backgroundColor: primaryColor,
+        foregroundColor: Colors.white,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
         ),
+        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 24),
+        textStyle: GoogleFonts.poppins(fontWeight: FontWeight.w600),
       ),
-    );
-  }
+    ),
+
+    textTheme: GoogleFonts.poppinsTextTheme(
+      ThemeData.dark().textTheme,
+    ),
+  );
 }
-// TODO Implement this library.

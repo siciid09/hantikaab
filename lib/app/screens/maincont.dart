@@ -1,9 +1,21 @@
 // lib/app/screens/maincont.dart
+// Import the app tester
+import 'package:hantikaab/app/market/apptest.dart';
+import 'dart:async';
+import 'dart:io';
+import 'dart:convert'; // Added for JSON encoding/decoding
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:hantikaab/app/auth/wrapper.dart';
+import 'package:hantikaab/app/market/mainct.dart' hide brandBlue;
+import 'package:hantikaab/app/market/orders.dart' hide brandBlue;
+import 'package:hantikaab/app/market/storeslist.dart';
+import 'package:hantikaab/app/providers/brach.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:hantikaab/app/auth/authprovider.dart';
 import 'package:hantikaab/app/screens/activitylog.dart';
 import 'package:hantikaab/app/screens/backupres.dart';
@@ -12,6 +24,8 @@ import 'package:hantikaab/app/screens/notes.dart';
 import 'package:hantikaab/app/screens/notify.dart';
 import 'package:hantikaab/theme.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:hantikaab/app/screens/support.dart';
 
 // --- Main App Screen Imports ---
 import 'package:hantikaab/app/screens/dashboard_screen.dart';
@@ -19,12 +33,12 @@ import 'package:hantikaab/app/screens/reports_screen.dart';
 import 'package:hantikaab/app/screens/sales_screen.dart';
 import 'package:hantikaab/app/screens/debtscr.dart';
 import 'package:hantikaab/app/screens/inventorydash.dart';
-import 'package:hantikaab/app/screens/inc_exp.dart';
 import 'package:hantikaab/app/screens/invoices.dart';
-import 'package:hantikaab/app/screens/settings.dart';
 import 'package:hantikaab/app/screens/subscribtion.dart';
+import 'package:hantikaab/app/screens/inc_exp.dart' hide StringExtension;
+import 'package:hantikaab/app/screens/settings.dart'
+    hide SettingsStringExtension;
 import 'package:hantikaab/app/screens/teamusers.dart';
-import 'package:hantikaab/maindash.dart';
 
 // --- Page Imports for the "Add" Menu ---
 import 'package:hantikaab/app/pages/add_sale.dart';
@@ -33,6 +47,12 @@ import 'package:hantikaab/app/pages/adddebit.dart'
 import 'package:hantikaab/app/pages/addpro.dart';
 import 'package:hantikaab/app/pages/add_income.dart';
 import 'package:hantikaab/app/pages/add_expen.dart';
+
+// --- NEW: Tutorials Import ---
+import 'package:hantikaab/app/screens/tutorials_screen.dart';
+
+// 🔥 FIX: Import Login Screen for Logout Navigation
+import 'package:hantikaab/app/auth/logins.dart';
 
 extension StringExtension on String {
   String capitalize() {
@@ -54,6 +74,7 @@ class MainScreen extends StatefulWidget {
 class _MainScreenState extends State<MainScreen> {
   int _selectedIndex = 0;
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+  Stream<int>? _notificationStream; // Nullable to prevent premature init
 
   static const List<Widget> _pages = <Widget>[
     DashboardScreen(), // Index 0: Home
@@ -61,6 +82,102 @@ class _MainScreenState extends State<MainScreen> {
     DebitsScreen(), // Index 2: Customers
     SalesScreen(), // Index 3: Sales
   ];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkNewUserAlert();
+      _initNotificationStream();
+      final auth = Provider.of<AppAuthProvider>(context, listen: false);
+      if (auth.storeId != null) {
+        Provider.of<BranchProvider>(context, listen: false)
+            .fetchBranches(auth.storeId!);
+      }
+    });
+  }
+
+  void _initNotificationStream() {
+    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+    if (authProvider.storeId != null) {
+      setState(() {
+        _notificationStream =
+            _buildRealNotificationStream(authProvider.storeId!);
+      });
+    }
+  }
+
+  Stream<int> _buildRealNotificationStream(String storeId) {
+    return FirebaseFirestore.instance
+        .collection('notifications')
+        .orderBy('createdAt', descending: true)
+        .limit(20)
+        .snapshots()
+        .asyncMap((snapshot) async {
+      final prefs = await SharedPreferences.getInstance();
+      final readIds = prefs.getStringList('read_notifications') ?? [];
+
+      int count = 0;
+      for (var doc in snapshot.docs) {
+        final data = doc.data();
+        final String id = doc.id;
+
+        bool isForMe = false;
+        if (data['targetType'] == 'all') isForMe = true;
+        if (data['targetStores'] is List &&
+            (data['targetStores'] as List).contains(storeId)) {
+          isForMe = true;
+        }
+
+        if (isForMe && !readIds.contains(id)) {
+          count++;
+        }
+      }
+      return count;
+    });
+  }
+
+  Future<void> _checkNewUserAlert() async {
+    final prefs = await SharedPreferences.getInstance();
+    final isNewUser = prefs.getBool('is_new_signup') ?? false;
+
+    if (isNewUser && mounted) {
+      await prefs.remove('is_new_signup');
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Text("Welcome to HantiKaab!"),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Ionicons.gift_outline, size: 50, color: Colors.blue),
+              const SizedBox(height: 16),
+              Text(
+                "Your account has been created successfully.\n\nYou have received a 2-day free trial to explore all features.",
+                textAlign: TextAlign.center,
+                style: GoogleFonts.poppins(fontSize: 14),
+              ),
+            ],
+          ),
+          actions: [
+            ElevatedButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Theme.of(context).primaryColor,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8)),
+              ),
+              child: const Text("Get Started",
+                  style: TextStyle(color: Colors.white)),
+            ),
+          ],
+        ),
+      );
+    }
+  }
 
   void _onItemTapped(int index) {
     if (index < _pages.length) {
@@ -87,7 +204,7 @@ class _MainScreenState extends State<MainScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('Create New',
+              Text('Shaqo Cusub Ku Dar',
                   style: GoogleFonts.poppins(
                       fontWeight: FontWeight.bold, fontSize: 20)),
               const SizedBox(height: 16),
@@ -99,31 +216,31 @@ class _MainScreenState extends State<MainScreen> {
                 crossAxisSpacing: 12,
                 children: <Widget>[
                   _buildMenuOption(
-                      context, Ionicons.cart_outline, 'Sale', Colors.blue,
+                      context, Ionicons.cart_outline, 'Iib', Colors.blue,
                       onTapPage: () => Navigator.push(
                           context,
                           MaterialPageRoute(
                               builder: (context) => const AddSalePage()))),
                   _buildMenuOption(
-                      context, Ionicons.trending_down, 'Expense', Colors.red,
+                      context, Ionicons.trending_down, 'Kharash', Colors.red,
                       onTapPage: () => Navigator.push(
                           context,
                           MaterialPageRoute(
                               builder: (context) => const ExpensePage()))),
                   _buildMenuOption(
-                      context, Ionicons.trending_up, 'Income', Colors.green,
+                      context, Ionicons.trending_up, 'Dakhli', Colors.green,
                       onTapPage: () => Navigator.push(
                           context,
                           MaterialPageRoute(
                               builder: (context) => const IncomePage()))),
-                  _buildMenuOption(context, Ionicons.person_add_outline,
-                      'Customer (Debt)', Colors.orange,
+                  _buildMenuOption(context, Ionicons.person_add_outline, 'Dayn',
+                      Colors.orange,
                       onTapPage: () => Navigator.push(
                           context,
                           MaterialPageRoute(
                               builder: (context) => const DebitPage()))),
                   _buildMenuOption(
-                      context, Ionicons.cube_outline, 'Product', Colors.purple,
+                      context, Ionicons.cube_outline, 'Badeecad', Colors.purple,
                       onTapPage: () => Navigator.push(
                           context,
                           MaterialPageRoute(
@@ -135,6 +252,41 @@ class _MainScreenState extends State<MainScreen> {
                           MaterialPageRoute(
                               builder: (context) => const InvoiceScreen(
                                   startWithAddInvoice: true)))),
+                  _buildMenuOption(context, Ionicons.school_outline,
+                      'Tusmo iyo hagid (barao)', Colors.indigo,
+                      onTapPage: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (context) => const TutorialsScreen()))),
+                  // 🚀 ADD THIS NEW BUTTON FOR THE APP TESTER
+                  _buildMenuOption(context, Ionicons.bug_outline, 'Shop Now',
+                      Colors.redAccent,
+                      onTapPage: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (context) =>
+                                  const MainMarketplaceContainer()))),
+                  // 🚀 ADD THIS NEW BUTTON FOR THE APP TESTER
+                  _buildMenuOption(context, Ionicons.bug_outline,
+                      'Online Orders', Colors.redAccent,
+                      onTapPage: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (context) =>
+                                  const MerchantOrdersScreen()))),
+                  _buildMenuOption(context, Ionicons.eye_outline,
+                      'Public Store', Colors.blueGrey, onTapPage: () {
+                    // Fetch the live logged-in user's store ID and name
+                    final auth =
+                        Provider.of<AppAuthProvider>(context, listen: false);
+                    Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                            builder: (context) => StoreDetailScreen(
+                                storeId:
+                                    auth.storeId ?? auth.user?.storeId ?? '',
+                                storeName: auth.user?.name ?? 'My Store')));
+                  }),
                 ],
               ),
             ],
@@ -149,8 +301,8 @@ class _MainScreenState extends State<MainScreen> {
       {VoidCallback? onTapPage}) {
     return InkWell(
       onTap: () {
-        Navigator.pop(context); // Close the bottom sheet first
-        onTapPage?.call(); // Execute the specific page navigation
+        Navigator.pop(context);
+        onTapPage?.call();
       },
       borderRadius: BorderRadius.circular(16),
       child: Container(
@@ -180,15 +332,36 @@ class _MainScreenState extends State<MainScreen> {
     return Scaffold(
       key: _scaffoldKey,
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+
+      // ---------------------------------------------------------
+      // 🔥 FIX: SAFE LOGOUT LOGIC APPLIED HERE
+      // ---------------------------------------------------------
       drawer: CustomDrawer(
-        onLogout: () async {
-          await FirebaseAuth.instance.signOut();
-        },
         onNavigateToTab: (index) {
-          Navigator.pop(context);
+          Navigator.pop(context); // Close drawer first
           _onItemTapped(index);
         },
+
+        // 1. CLEAR THE UI STACK
+        // This closes the drawer and any open dialogs/sheets immediately.
+        // It forces the app back to the "Root" (AuthWrapper).
+        // 1. THE NUCLEAR RESET: Wipe all screens from RAM and restart at AuthWrapper
+        // 🛡️ THE NUCLEAR RESET: Wipe all screens from RAM and restart at AuthWrapper
+        onLogout: () {
+          Navigator.of(context).pushAndRemoveUntil(
+            MaterialPageRoute(builder: (context) => const AuthWrapper()),
+            (route) =>
+                false, // This deletes all "Recent" screens from memory (RAM)
+          );
+
+          // Clear session data and listeners in the background
+          Provider.of<AppAuthProvider>(context, listen: false).signOut();
+        },
       ),
+
+      // ---------------------------------------------------------
+      // REST OF YOUR CODE (UNTOUCHED)
+      // ---------------------------------------------------------
       appBar: AppBar(
         scrolledUnderElevation: 0.0,
         elevation: 0,
@@ -199,10 +372,47 @@ class _MainScreenState extends State<MainScreen> {
             tooltip: 'Menu',
           ),
         ),
-        title: Text('Hello, $displayName!',
-            style: Theme.of(context).appBarTheme.titleTextStyle),
+        title: Consumer<BranchProvider>(
+          builder: (context, branchProv, child) {
+            if (branchProv.branches.isEmpty) {
+              return Text('Hello, $displayName!',
+                  style: Theme.of(context).appBarTheme.titleTextStyle);
+            }
+            return DropdownButtonHideUnderline(
+              child: DropdownButton<dynamic>(
+                value: branchProv.currentBranch,
+                icon: Icon(Ionicons.chevron_down_outline,
+                    color: Theme.of(context).iconTheme.color, size: 16),
+                style: Theme.of(context)
+                        .appBarTheme
+                        .titleTextStyle
+                        ?.copyWith(fontSize: 16) ??
+                    GoogleFonts.poppins(
+                        fontSize: 16, fontWeight: FontWeight.bold),
+                items: branchProv.branches
+                    .map((b) => DropdownMenuItem<dynamic>(
+                        value: b,
+                        child: Text(b.name, overflow: TextOverflow.ellipsis)))
+                    .toList(),
+                onChanged: (b) {
+                  if (b != null) branchProv.switchBranch(b);
+                },
+              ),
+            );
+          },
+        ),
         centerTitle: true,
         actions: [
+          IconButton(
+            icon: const Icon(Ionicons.add_circle_outline),
+            tooltip: 'Add Branch',
+            onPressed: () {
+              final auth = Provider.of<AppAuthProvider>(context, listen: false);
+              final branchProv =
+                  Provider.of<BranchProvider>(context, listen: false);
+              _showAddBranchDialog(context, auth, branchProv);
+            },
+          ),
           IconButton(
             icon: Icon(themeProvider.isDarkMode
                 ? Ionicons.sunny_outline
@@ -212,16 +422,47 @@ class _MainScreenState extends State<MainScreen> {
             },
             tooltip: 'Toggle Theme',
           ),
-          IconButton(
-            icon: const Icon(Ionicons.notifications_outline),
-            onPressed: () {
-              Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                      builder: (context) => const NotificationScreen()));
-            },
-            tooltip: 'Notifications',
-          ),
+          StreamBuilder<int>(
+              stream: _notificationStream ?? Stream.value(0),
+              builder: (context, snapshot) {
+                int unreadCount = snapshot.data ?? 0;
+                return Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    IconButton(
+                      icon: const Icon(Ionicons.notifications_outline),
+                      onPressed: () {
+                        Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                                builder: (context) =>
+                                    const NotificationScreen())).then((_) {
+                          setState(() {});
+                        });
+                      },
+                      tooltip: 'Notifications',
+                    ),
+                    if (unreadCount > 0)
+                      Positioned(
+                        right: 8,
+                        top: 8,
+                        child: Container(
+                          padding: const EdgeInsets.all(4),
+                          decoration: const BoxDecoration(
+                              color: Colors.red, shape: BoxShape.circle),
+                          constraints:
+                              const BoxConstraints(minWidth: 16, minHeight: 16),
+                          child: Text(unreadCount > 9 ? '9+' : '$unreadCount',
+                              style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold),
+                              textAlign: TextAlign.center),
+                        ),
+                      ),
+                  ],
+                );
+              }),
           const SizedBox(width: 8),
         ],
       ),
@@ -242,11 +483,10 @@ class _MainScreenState extends State<MainScreen> {
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceAround,
             children: <Widget>[
-              // ✅ FIXED: Updated calls to _buildNavItem with solid icons
               _buildNavItem(Ionicons.home_outline, Ionicons.home, 'Guudka', 0),
               _buildNavItem(Ionicons.stats_chart_outline, Ionicons.stats_chart,
                   'Falanqayn', 1),
-              const SizedBox(width: 40), // Space for the FAB
+              const SizedBox(width: 40),
               _buildNavItem(
                   Ionicons.people_outline, Ionicons.people, 'Daymaha', 2),
               _buildNavItem(Ionicons.cash_outline, Ionicons.cash, 'IIbka', 3),
@@ -257,7 +497,39 @@ class _MainScreenState extends State<MainScreen> {
     );
   }
 
-  // ✅ FIXED: Bottom navigation item style updated
+  void _showAddBranchDialog(
+      BuildContext context, AppAuthProvider auth, BranchProvider branchProv) {
+    TextEditingController c = TextEditingController();
+    showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16)),
+              title: const Text("New Branch"),
+              content: TextField(
+                  controller: c,
+                  decoration: const InputDecoration(
+                      hintText: "Branch Name",
+                      prefixIcon: Icon(Ionicons.business_outline))),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text("Cancel")),
+                ElevatedButton(
+                    onPressed: () async {
+                      if (c.text.isEmpty) return;
+                      bool success = await branchProv.createNewBranch(
+                          context: ctx,
+                          storeId: auth.storeId ?? '',
+                          branchName: c.text,
+                          planId: auth.subscriptionPlanId ?? 'trial');
+                      if (success && ctx.mounted) Navigator.pop(ctx);
+                    },
+                    child: const Text("Save"))
+              ],
+            ));
+  }
+
   Widget _buildNavItem(
       IconData outlineIcon, IconData solidIcon, String label, int index) {
     final isSelected = _selectedIndex == index;
@@ -292,7 +564,7 @@ class _MainScreenState extends State<MainScreen> {
 }
 
 // =========================================================================
-// == CUSTOM DRAWER WIDGET
+// == CUSTOM DRAWER WIDGET (OPTIMIZED)
 // =========================================================================
 class CustomDrawer extends StatefulWidget {
   final VoidCallback onLogout;
@@ -305,69 +577,143 @@ class CustomDrawer extends StatefulWidget {
 }
 
 class _CustomDrawerState extends State<CustomDrawer> {
-  Map<String, dynamic>? _userData;
-  Map<String, dynamic>? _storeData;
+  // Use a map to hold data. Keys: 'name', 'subtitle', 'logoUrl', 'isAdmin'
+  Map<String, dynamic> _drawerData = {};
   bool _isLoading = true;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        _loadData();
-      }
-    });
+    _loadDrawerData();
   }
 
-  Future<void> _loadData() async {
-    if (!mounted) return;
-    setState(() => _isLoading = true);
-    try {
-      final user = Provider.of<AppAuthProvider>(context, listen: false).user;
-      if (user == null) return;
+  /// Loads Drawer data from Cache (SharedPrefs) immediately.
+  /// Only fetches from Network if cache is empty.
+  Future<void> _loadDrawerData() async {
+    final provider = Provider.of<AppAuthProvider>(context, listen: false);
+    final user = provider.user;
 
-      final userDoc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(user.uid)
-          .get();
-      if (userDoc.exists && mounted) {
-        setState(() => _userData = userDoc.data());
+    // 1. Initial State from Provider (Instant)
+    if (user != null) {
+      _drawerData = {
+        'name': user.name ?? 'User',
+        'subtitle': user.role?.capitalize() ?? 'Member',
+        'isAdmin': user.role == 'admin',
+        'logoUrl': '', // Placeholder until cache/network loads
+        'storeId': user.storeId,
+        'email': user.email,
+        'phone': user.phone,
+      };
+    }
+
+    // 2. Load from SharedPreferences (Fast Local)
+    final prefs = await SharedPreferences.getInstance();
+    final cachedStoreInfo =
+        prefs.getString('cached_store_info_${user?.storeId}');
+    if (cachedStoreInfo != null) {
+      try {
+        final info = jsonDecode(cachedStoreInfo);
+        if (mounted) {
+          setState(() {
+            _drawerData['name'] = info['storeName'] ?? _drawerData['name'];
+            _drawerData['subtitle'] =
+                info['category'] ?? _drawerData['subtitle'];
+            _drawerData['logoUrl'] = info['logoUrl'] ?? '';
+            // Also store these for EditProfileSheet
+            _drawerData['storePhone'] = info['storePhone'];
+            _drawerData['storeAddress'] = info['storeAddress'];
+            _isLoading = false;
+          });
+        }
+      } catch (e) {
+        // Cache corrupted, ignore
+      }
+    }
+
+    // 3. Network Fetch (Lazy - only if needed)
+    // If we have no logo or name from cache, fetch it.
+    // Or if we just want to ensure freshness silently.
+    if (_drawerData['logoUrl'] == '' && user?.storeId != null) {
+      _fetchNetworkData(user!.storeId!);
+    } else {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _fetchNetworkData(String storeId) async {
+    try {
+      final results = await Future.wait([
+        FirebaseFirestore.instance.collection('stores').doc(storeId).get(),
+        FirebaseFirestore.instance
+            .collection('settings')
+            .where('storeId', isEqualTo: storeId)
+            .limit(1)
+            .get(),
+      ]);
+
+      final storeDoc = results[0] as DocumentSnapshot;
+      final settingsQuery = results[1] as QuerySnapshot;
+
+      Map<String, dynamic> newData = {};
+      if (storeDoc.exists) {
+        final data = storeDoc.data() as Map<String, dynamic>;
+        newData['storeName'] = data['name'];
+        newData['category'] = data['category'];
+        newData['storePhone'] = data['phone'];
+        newData['storeAddress'] = data['address'];
+      }
+      if (settingsQuery.docs.isNotEmpty) {
+        final data = settingsQuery.docs.first.data() as Map<String, dynamic>;
+        newData['logoUrl'] = data['logoUrl'];
       }
 
-      final storeId = userDoc.data()?['storeId'];
-      if (storeId == null) return;
+      // Update UI
+      if (mounted) {
+        setState(() {
+          if (newData['storeName'] != null)
+            _drawerData['name'] = newData['storeName'];
+          if (newData['category'] != null)
+            _drawerData['subtitle'] = newData['category'];
+          if (newData['logoUrl'] != null)
+            _drawerData['logoUrl'] = newData['logoUrl'];
+          _drawerData['storePhone'] = newData['storePhone'];
+          _drawerData['storeAddress'] = newData['storeAddress'];
+          _isLoading = false;
+        });
 
-      final storeDoc = await FirebaseFirestore.instance
-          .collection('stores')
-          .doc(storeId)
-          .get();
-      if (storeDoc.exists && mounted) {
-        setState(() => _storeData = storeDoc.data());
+        // Update Cache
+        final prefs = await SharedPreferences.getInstance();
+        prefs.setString(
+            'cached_store_info_$storeId', jsonEncode(newData)); // Save minimal
       }
     } catch (e) {
-      debugPrint("Error loading drawer data: $e");
-    } finally {
       if (mounted) setState(() => _isLoading = false);
     }
   }
 
   void _navigateToScreen(BuildContext context, Widget screen) {
-    Navigator.pop(context); // Close drawer first
-    Future.delayed(const Duration(milliseconds: 250), () {
+    Navigator.pop(context);
+    // Slight delay to allow drawer close animation to finish smoothy
+    Future.delayed(const Duration(milliseconds: 200), () {
       Navigator.push(context, MaterialPageRoute(builder: (context) => screen));
     });
   }
 
-  // ✅ FIXED: Method now correctly shows the improved EditProfileSheet
   void _showEditProfileSheet(BuildContext context) {
     Navigator.pop(context);
+
+    // Pass existing data to the sheet so it doesn't need to load again!
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) => EditProfileSheet(
+        initialData: _drawerData, // <--- PASSING DATA HERE
         onProfileUpdated: () {
-          _loadData(); // Refresh drawer data after profile is updated
+          // Force refresh on parent when done
+          if (_drawerData['storeId'] != null) {
+            _fetchNetworkData(_drawerData['storeId']);
+          }
         },
       ),
     );
@@ -391,15 +737,10 @@ class _CustomDrawerState extends State<CustomDrawer> {
   @override
   Widget build(BuildContext context) {
     final Color primaryBlue = Theme.of(context).primaryColor;
-    final bool isAdmin = _userData?['role'] == 'admin';
-    final String displayName = isAdmin
-        ? (_storeData?['name'] ?? 'Business Owner')
-        : (_userData?['name'] ?? 'Team Member');
-
-    final String displaySubtitle = isAdmin
-        ? '${StringExtension((_storeData?['businessType'] as String?) ?? 'Business').capitalize()} Plan'
-        : StringExtension((_userData?['role'] as String?) ?? 'Member')
-            .capitalize();
+    final bool isAdmin = _drawerData['isAdmin'] ?? false;
+    final String displayName = _drawerData['name'] ?? 'User';
+    final String displaySubtitle = _drawerData['subtitle'] ?? 'Member';
+    final String? logoUrl = _drawerData['logoUrl'];
 
     return Drawer(
       child: ListView(
@@ -416,76 +757,77 @@ class _CustomDrawerState extends State<CustomDrawer> {
                 color: primaryBlue,
                 borderRadius: const BorderRadius.only(
                     bottomRight: Radius.circular(25.0))),
-            child: _isLoading
-                ? const Center(
-                    child: CircularProgressIndicator(color: Colors.white))
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const SizedBox(height: 20),
-                      Row(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 20),
+                Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 28,
+                      backgroundColor: Colors.white.withOpacity(0.9),
+                      backgroundImage: (logoUrl != null && logoUrl.isNotEmpty)
+                          ? NetworkImage(logoUrl)
+                          : null,
+                      child: (logoUrl == null || logoUrl.isEmpty)
+                          ? Icon(
+                              isAdmin
+                                  ? Ionicons.business_outline
+                                  : Ionicons.person_outline,
+                              size: 32,
+                              color: primaryBlue)
+                          : null,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          CircleAvatar(
-                              radius: 28,
-                              backgroundColor: Colors.white.withOpacity(0.9),
-                              child: Icon(
-                                  isAdmin
-                                      ? Ionicons.business_outline
-                                      : Ionicons.person_outline,
-                                  size: 32,
-                                  color: primaryBlue)),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(displayName,
-                                    style: GoogleFonts.poppins(
-                                        color: Colors.white,
-                                        fontSize: 18,
-                                        fontWeight: FontWeight.w600)),
-                                Text(displaySubtitle,
-                                    style: GoogleFonts.poppins(
-                                        color: Colors.white70, fontSize: 12)),
-                                const SizedBox(height: 6),
-                                if (isAdmin)
-                                  InkWell(
-                                    // ✅ FIXED: Tap handler is now correct
-                                    onTap: () => _showEditProfileSheet(context),
-                                    borderRadius: BorderRadius.circular(8),
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 8.0, vertical: 4.0),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          const Icon(Ionicons.create_outline,
-                                              size: 16, color: Colors.white),
-                                          const SizedBox(width: 4),
-                                          Text('Edit Profile',
-                                              style: GoogleFonts.poppins(
-                                                  color: Colors.white,
-                                                  fontSize: 13,
-                                                  fontWeight: FontWeight.w500)),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                              ],
+                          Text(displayName,
+                              style: GoogleFonts.poppins(
+                                  color: Colors.white,
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w600)),
+                          Text(displaySubtitle,
+                              style: GoogleFonts.poppins(
+                                  color: Colors.white70, fontSize: 12)),
+                          const SizedBox(height: 6),
+                          if (isAdmin)
+                            InkWell(
+                              onTap: () => _showEditProfileSheet(context),
+                              borderRadius: BorderRadius.circular(8),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8.0, vertical: 4.0),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Ionicons.create_outline,
+                                        size: 16, color: Colors.white),
+                                    const SizedBox(width: 4),
+                                    Text('Edit Profile',
+                                        style: GoogleFonts.poppins(
+                                            color: Colors.white,
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w500)),
+                                  ],
+                                ),
+                              ),
                             ),
-                          ),
                         ],
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
-          // ... The rest of the drawer items remain the same
           const SizedBox(height: 10),
           _buildDrawerItem(Ionicons.grid_outline, 'Dashboard',
               () => widget.onNavigateToTab(0)),
           _buildDrawerItem(Ionicons.document_text_outline, 'Invoices',
               () => _navigateToScreen(context, const InvoiceScreen())),
-          _buildDrawerItem(Ionicons.cash_outline, 'Income & Expenses',
+          _buildDrawerItem(Ionicons.cash_outline, 'Dakhli iyo Kharash',
               () => _navigateToScreen(context, const IncomeExpensesScreen())),
           _buildDrawerItem(Ionicons.calculator_outline, 'Xisaabiye',
               () => _navigateToScreen(context, const CalculatorScreen())),
@@ -493,11 +835,8 @@ class _CustomDrawerState extends State<CustomDrawer> {
               () => _navigateToScreen(context, const InventoryScreen())),
           _buildDrawerItem(Ionicons.reader_outline, 'Xasuus Qor',
               () => _navigateToScreen(context, const NotesPage())),
-          _buildDrawerItem(
-              Ionicons.notifications_outline,
-              'Reminders',
-              () => _navigateToScreen(
-                  context, const PlaceholderScreen(title: 'Reminders'))),
+          _buildDrawerItem(Ionicons.help_buoy_outline, 'Support & Feedback',
+              () => _navigateToScreen(context, const SupportScreen())),
           _buildDrawerItem(Ionicons.time_outline, 'Activity Log',
               () => _navigateToScreen(context, const ActivityLogScreen())),
           _buildDrawerItem(Ionicons.settings_outline, 'Settings',
@@ -506,6 +845,10 @@ class _CustomDrawerState extends State<CustomDrawer> {
               () => _navigateToScreen(context, const BackupRestoreScreen())),
           _buildDrawerItem(Ionicons.calendar_outline, 'Subscription',
               () => _navigateToScreen(context, const SubscriptionScreen())),
+          _buildDrawerItem(Ionicons.cart_outline, 'Online Orders',
+              () => _navigateToScreen(context, const MerchantOrdersScreen())),
+          _buildDrawerItem(Ionicons.school_outline, 'Hage iyo Tusmo',
+              () => _navigateToScreen(context, const TutorialsScreen())),
           if (isAdmin)
             _buildDrawerItem(Ionicons.people_circle_outline, 'Team / Users',
                 () => _navigateToScreen(context, const TeamScreen())),
@@ -535,11 +878,14 @@ class _CustomDrawerState extends State<CustomDrawer> {
 }
 
 // =========================================================================
-// == EDIT PROFILE DRAGGABLE SHEET (✅ FIXED)
+// == EDIT PROFILE DRAGGABLE SHEET (UPDATED)
 // =========================================================================
 class EditProfileSheet extends StatefulWidget {
   final VoidCallback onProfileUpdated;
-  const EditProfileSheet({super.key, required this.onProfileUpdated});
+  final Map<String, dynamic>? initialData; // Added to prevent reloading
+
+  const EditProfileSheet(
+      {super.key, required this.onProfileUpdated, this.initialData});
 
   @override
   State<EditProfileSheet> createState() => _EditProfileSheetState();
@@ -551,17 +897,115 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
   bool _isSaving = false;
   String? _storeId;
 
+  // Form Controllers
   final _businessNameController = TextEditingController();
   final _phoneController = TextEditingController();
   final _addressController = TextEditingController();
   final _businessTypeController = TextEditingController();
-  final _currencyController = TextEditingController();
   final _emailController = TextEditingController();
+
+  List<String> _selectedCurrencies = [];
+  List<String> _availableCurrencies = [
+    'USD',
+    'SLSH',
+    'SOS',
+    'KES',
+    'ETB' 'FRANC'
+  ]; // Default fallbacks
+  File? _logoImageFile;
+  String? _existingLogoUrl;
+  bool _logoRemoved = false;
 
   @override
   void initState() {
     super.initState();
-    _loadBusinessData();
+    _initializeData();
+  }
+
+  Future<void> _initializeData() async {
+    // 1. Fetch dynamic currencies from Firestore
+    try {
+      final snap =
+          await FirebaseFirestore.instance.collection('currencies').get();
+      if (snap.docs.isNotEmpty) {
+        final globalCurrencies = snap.docs
+            .map((doc) =>
+                (doc.data()['code'] ?? doc.id).toString().toUpperCase())
+            .toList();
+        if (mounted) {
+          setState(() {
+            _availableCurrencies =
+                {..._availableCurrencies, ...globalCurrencies}.toList();
+          });
+        }
+      }
+    } catch (e) {
+      debugPrint('Error fetching currencies: $e');
+    }
+
+    // 2. Load the rest of the profile data
+    if (widget.initialData != null && widget.initialData!['storeId'] != null) {
+      _populateFromInitialData();
+    } else {
+      _loadBusinessDataOptimized();
+    }
+  }
+
+  // 🔥 Dialog to add a custom currency code
+  void _showAddCurrencyDialog() {
+    final customCurrController = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text("Add Custom Currency",
+            style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
+        content: TextField(
+          controller: customCurrController,
+          maxLength: 5, // Keep it short (e.g. GBP, AED)
+          textCapitalization: TextCapitalization.characters,
+          decoration: const InputDecoration(
+            hintText: "e.g., GBP, AED, EUR",
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text("Cancel")),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+                backgroundColor: brandBlue, foregroundColor: Colors.white),
+            onPressed: () {
+              final newCurr = customCurrController.text.trim().toUpperCase();
+              if (newCurr.isNotEmpty) {
+                setState(() {
+                  if (!_availableCurrencies.contains(newCurr)) {
+                    _availableCurrencies.add(newCurr);
+                  }
+                  if (!_selectedCurrencies.contains(newCurr)) {
+                    _selectedCurrencies.add(newCurr);
+                  }
+                });
+                Navigator.pop(ctx);
+              }
+            },
+            child: const Text("Add"),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _populateFromInitialData() {
+    final data = widget.initialData!;
+    _storeId = data['storeId'];
+    _businessNameController.text = data['name'] ?? '';
+    _businessTypeController.text = data['subtitle'] ?? ''; // Category usually
+    _existingLogoUrl = data['logoUrl'];
+    _phoneController.text = data['storePhone'] ?? data['phone'] ?? '';
+    _addressController.text = data['storeAddress'] ?? '';
+    _emailController.text = data['email'] ?? '';
+    setState(() => _isLoading = false);
   }
 
   @override
@@ -570,18 +1014,85 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
     _phoneController.dispose();
     _addressController.dispose();
     _businessTypeController.dispose();
-    _currencyController.dispose();
     _emailController.dispose();
     super.dispose();
   }
 
-  Future<void> _loadBusinessData() async {
-    // ... load data logic remains the same
+  String _getPlanId(String? rawPlanId) {
+    final plan = rawPlanId?.toLowerCase() ?? 'trial';
+    if (['pro', 'standard'].contains(plan)) return 'standard';
+    if (['plan3', 'business'].contains(plan)) return 'business';
+    return 'trial';
+  }
+
+  void _showUpgradeDialog() {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text("Upgrade Required",
+            style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
+        content: Text(
+            "To upload a company logo, please upgrade your plan to Standard or Business.",
+            style: GoogleFonts.poppins()),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text("Cancel")),
+          ElevatedButton(
+            onPressed: () {
+              Navigator.of(ctx).pop();
+              Navigator.of(context).push(MaterialPageRoute(
+                  builder: (_) => const SubscriptionScreen()));
+            },
+            child: const Text("Upgrade Now"),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _pickLogoImage() async {
+    final pickedFile = await ImagePicker()
+        .pickImage(source: ImageSource.gallery, imageQuality: 80);
+    if (pickedFile != null) {
+      setState(() {
+        _logoImageFile = File(pickedFile.path);
+        _logoRemoved = false;
+      });
+    }
+  }
+
+  void _removeLogo() {
+    setState(() {
+      _logoImageFile = null;
+      _existingLogoUrl = null;
+      _logoRemoved = true;
+    });
+  }
+
+  Future<String?> _uploadLogo(File imageFile) async {
+    if (_storeId == null || _storeId!.isEmpty) return null;
+    try {
+      final ref = FirebaseStorage.instance
+          .ref()
+          .child('company_logos')
+          .child('$_storeId.jpg');
+      UploadTask uploadTask = ref.putFile(imageFile);
+      final snapshot = await uploadTask.whenComplete(() => {});
+      return await snapshot.ref.getDownloadURL();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  Future<void> _loadBusinessDataOptimized() async {
     setState(() => _isLoading = true);
     try {
       final user = FirebaseAuth.instance.currentUser;
       if (user == null) throw Exception("User not logged in");
 
+      // Fetch user doc first to get store ID
       final userDoc = await FirebaseFirestore.instance
           .collection('users')
           .doc(user.uid)
@@ -589,56 +1100,128 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
       if (!userDoc.exists) throw Exception("User profile not found");
 
       _storeId = userDoc.data()?['storeId'];
-      if (_storeId == null) throw Exception("Store ID not found for user");
+      if (_storeId == null) throw Exception("Store ID not found");
 
-      final storeDoc = await FirebaseFirestore.instance
-          .collection('stores')
-          .doc(_storeId)
-          .get();
-      if (!storeDoc.exists) throw Exception("Store data not found");
+      // Parallel Fetch: Store Doc + Settings Doc
+      final results = await Future.wait([
+        FirebaseFirestore.instance.collection('stores').doc(_storeId).get(),
+        FirebaseFirestore.instance
+            .collection('settings')
+            .where('storeId', isEqualTo: _storeId)
+            .limit(1)
+            .get()
+      ]);
 
-      final storeData = storeDoc.data();
-      _businessNameController.text = storeData?['name'] ?? '';
-      _phoneController.text = storeData?['phone'] ?? '';
-      _addressController.text = storeData?['address'] ?? '';
-      _businessTypeController.text = storeData?['businessType'] ?? '';
-      _currencyController.text = storeData?['currency'] ?? 'USD';
-      _emailController.text = storeData?['email'] ?? '';
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text("Error loading data: $e"),
-            backgroundColor: Colors.red));
+      final storeDoc = results[0] as DocumentSnapshot;
+      final settingsQuery = results[1] as QuerySnapshot;
+
+      Map<String, dynamic>? settingsData;
+      if (settingsQuery.docs.isNotEmpty) {
+        settingsData = settingsQuery.docs.first.data() as Map<String, dynamic>;
+        _existingLogoUrl = settingsData['logoUrl'];
       }
+
+      if (storeDoc.exists) {
+        final storeData = storeDoc.data() as Map<String, dynamic>;
+
+        _businessNameController.text =
+            storeData['storeName'] ?? storeData['name'] ?? '';
+        _phoneController.text = storeData['storePhone'] ??
+            storeData['phone'] ??
+            settingsData?['storePhone'] ??
+            '';
+        _addressController.text = storeData['storeAddress'] ??
+            storeData['address'] ??
+            settingsData?['storeAddress'] ??
+            '';
+        _businessTypeController.text =
+            storeData['category'] ?? storeData['businessType'] ?? '';
+        _emailController.text = storeData['email'] ?? '';
+
+        if (settingsData != null && settingsData['currencies'] != null) {
+          _selectedCurrencies = List<String>.from(settingsData['currencies']);
+        } else if (storeData['currencies'] != null) {
+          _selectedCurrencies = List<String>.from(storeData['currencies']);
+        }
+
+        // 🔥 Ensure any saved custom currencies are added to the available chips
+        _availableCurrencies =
+            {..._availableCurrencies, ..._selectedCurrencies}.toList();
+      }
+    } catch (e) {
+      // Handle error silent or toast
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
   }
 
   Future<void> _saveChanges() async {
-    // ... save changes logic remains the same
     if (!_formKey.currentState!.validate()) return;
-    if (_storeId == null) {
+    if (_storeId == null) return;
+    if (_selectedCurrencies.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text("Error: Store ID is missing."),
+          content: Text("Please select at least one currency"),
           backgroundColor: Colors.red));
       return;
     }
 
     setState(() => _isSaving = true);
     try {
+      String? finalLogoUrl = _existingLogoUrl;
+
+      if (_logoImageFile != null) {
+        finalLogoUrl = await _uploadLogo(_logoImageFile!);
+      } else if (_logoRemoved) {
+        finalLogoUrl = '';
+      }
+
       await FirebaseFirestore.instance
           .collection('stores')
           .doc(_storeId)
           .update({
         'name': _businessNameController.text.trim(),
+        'storeName': _businessNameController.text.trim(),
         'phone': _phoneController.text.trim(),
+        'storePhone': _phoneController.text.trim(),
         'address': _addressController.text.trim(),
+        'storeAddress': _addressController.text.trim(),
+        'category': _businessTypeController.text.trim(),
         'businessType': _businessTypeController.text.trim(),
-        'currency': _currencyController.text.trim(),
         'email': _emailController.text.trim(),
+        'currencies': _selectedCurrencies,
         'updatedAt': FieldValue.serverTimestamp(),
       });
+
+      final settingsQuery = await FirebaseFirestore.instance
+          .collection('settings')
+          .where('storeId', isEqualTo: _storeId)
+          .limit(1)
+          .get();
+
+      Map<String, dynamic> settingsUpdate = {
+        'updatedAt': FieldValue.serverTimestamp(),
+        'currencies': _selectedCurrencies,
+        'storeName': _businessNameController.text.trim(),
+        'name': _businessNameController.text.trim(),
+        'storePhone': _phoneController.text.trim(),
+        'storeAddress': _addressController.text.trim(),
+      };
+
+      if (finalLogoUrl != null) {
+        settingsUpdate['logoUrl'] = finalLogoUrl;
+      }
+
+      if (settingsQuery.docs.isNotEmpty) {
+        await settingsQuery.docs.first.reference.update(settingsUpdate);
+      } else {
+        settingsUpdate['storeId'] = _storeId;
+        settingsUpdate['invoiceTemplate'] = 'default';
+        if (finalLogoUrl != null) settingsUpdate['logoUrl'] = finalLogoUrl;
+        await FirebaseFirestore.instance
+            .collection('settings')
+            .add(settingsUpdate);
+      }
+
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
             content: Text("Profile updated successfully!"),
@@ -657,59 +1240,15 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
     }
   }
 
-  // ✅ FIXED: New method to show a currency selection dialog
-  void _showCurrencySelectionDialog(BuildContext context) {
-    final availableCurrencies = [
-      'USD',
-      'SLSH',
-      'EUR',
-      'SOS',
-      'ETB',
-      'KES',
-      'DJF',
-    ];
-
-    showDialog(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: const Text('Select Currency'),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: ListView.builder(
-              shrinkWrap: true,
-              itemCount: availableCurrencies.length,
-              itemBuilder: (context, index) {
-                final currency = availableCurrencies[index];
-                return RadioListTile<String>(
-                  title: Text(currency),
-                  value: currency,
-                  groupValue: _currencyController.text,
-                  onChanged: (value) {
-                    if (value != null) {
-                      setState(() {
-                        _currencyController.text = value;
-                      });
-                      Navigator.of(context).pop();
-                    }
-                  },
-                );
-              },
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel'),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
+    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+    final rawPlan = authProvider.subscription?.planId;
+    final planId = _getPlanId(rawPlan);
+    final bool canUploadLogo = ['standard', 'business'].contains(planId);
+    final bool hasLogo = _logoImageFile != null ||
+        (_existingLogoUrl != null && _existingLogoUrl!.isNotEmpty);
+
     return DraggableScrollableSheet(
       initialChildSize: 0.9,
       minChildSize: 0.5,
@@ -737,21 +1276,91 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
                         controller: controller,
                         padding: const EdgeInsets.symmetric(horizontal: 16.0),
                         children: [
+                          Center(
+                            child: Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                InkWell(
+                                  onTap: canUploadLogo
+                                      ? _pickLogoImage
+                                      : _showUpgradeDialog,
+                                  borderRadius: BorderRadius.circular(60),
+                                  child: Stack(
+                                    children: [
+                                      CircleAvatar(
+                                        radius: 50,
+                                        backgroundColor: Colors.grey.shade200,
+                                        backgroundImage: _logoImageFile != null
+                                            ? FileImage(_logoImageFile!)
+                                            : (_existingLogoUrl != null &&
+                                                    _existingLogoUrl!.isNotEmpty
+                                                ? NetworkImage(
+                                                    _existingLogoUrl!)
+                                                : null) as ImageProvider?,
+                                        child: !hasLogo
+                                            ? Icon(Ionicons.business_outline,
+                                                size: 40,
+                                                color: Colors.grey.shade500)
+                                            : null,
+                                      ),
+                                      Positioned(
+                                        bottom: 0,
+                                        right: 0,
+                                        child: Container(
+                                          padding: const EdgeInsets.all(8),
+                                          decoration: BoxDecoration(
+                                              color: Theme.of(context)
+                                                  .primaryColor,
+                                              shape: BoxShape.circle),
+                                          child: Icon(
+                                              canUploadLogo
+                                                  ? Ionicons.camera_outline
+                                                  : Ionicons
+                                                      .lock_closed_outline,
+                                              color: Colors.white,
+                                              size: 16),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                if (hasLogo && canUploadLogo)
+                                  Positioned(
+                                    top: 0,
+                                    right: 0,
+                                    child: InkWell(
+                                      onTap: _removeLogo,
+                                      child: Container(
+                                        padding: const EdgeInsets.all(6),
+                                        decoration: BoxDecoration(
+                                            color: Colors.red.withOpacity(0.9),
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                                color: Colors.white, width: 2)),
+                                        child: const Icon(
+                                            Ionicons.trash_outline,
+                                            size: 16,
+                                            color: Colors.white),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 24),
                           Form(
                             key: _formKey,
                             child: Column(
                               children: [
-                                // ✅ FIXED: Replaced custom widget with standard TextFormField
                                 TextFormField(
                                   controller: _businessNameController,
                                   decoration: InputDecoration(
-                                    labelText: 'Business Name',
-                                    prefixIcon:
-                                        const Icon(Ionicons.business_outline),
-                                    border: OutlineInputBorder(
-                                        borderRadius:
-                                            BorderRadius.circular(12)),
-                                  ),
+                                      labelText: 'Business Name',
+                                      prefixIcon:
+                                          const Icon(Ionicons.business_outline),
+                                      border: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(12))),
                                   validator: (v) => v!.isEmpty
                                       ? 'Business Name is required'
                                       : null,
@@ -760,14 +1369,13 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
                                 TextFormField(
                                   controller: _businessTypeController,
                                   decoration: InputDecoration(
-                                    labelText: 'Business Type',
-                                    hintText: 'e.g., Retail, Service',
-                                    prefixIcon:
-                                        const Icon(Ionicons.briefcase_outline),
-                                    border: OutlineInputBorder(
-                                        borderRadius:
-                                            BorderRadius.circular(12)),
-                                  ),
+                                      labelText: 'Company Category/Type',
+                                      hintText: 'e.g., Retail, Service',
+                                      prefixIcon: const Icon(
+                                          Ionicons.briefcase_outline),
+                                      border: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(12))),
                                   validator: (v) => v!.isEmpty
                                       ? 'Business Type is required'
                                       : null,
@@ -777,29 +1385,25 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
                                   controller: _emailController,
                                   keyboardType: TextInputType.emailAddress,
                                   decoration: InputDecoration(
-                                    labelText: 'Contact Email',
-                                    prefixIcon:
-                                        const Icon(Ionicons.mail_outline),
-                                    border: OutlineInputBorder(
-                                        borderRadius:
-                                            BorderRadius.circular(12)),
-                                  ),
-                                  validator: (v) => v!.isEmpty
-                                      ? 'Contact Email is required'
-                                      : null,
+                                      labelText: 'Contact Email (Optional)',
+                                      prefixIcon:
+                                          const Icon(Ionicons.mail_outline),
+                                      border: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(12))),
+                                  validator: (v) => null,
                                 ),
                                 const SizedBox(height: 16),
                                 TextFormField(
                                   controller: _phoneController,
                                   keyboardType: TextInputType.phone,
                                   decoration: InputDecoration(
-                                    labelText: 'Phone Number',
-                                    prefixIcon:
-                                        const Icon(Ionicons.call_outline),
-                                    border: OutlineInputBorder(
-                                        borderRadius:
-                                            BorderRadius.circular(12)),
-                                  ),
+                                      labelText: 'Company Phone',
+                                      prefixIcon:
+                                          const Icon(Ionicons.call_outline),
+                                      border: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(12))),
                                   validator: (v) => v!.isEmpty
                                       ? 'Phone Number is required'
                                       : null,
@@ -808,34 +1412,69 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
                                 TextFormField(
                                   controller: _addressController,
                                   decoration: InputDecoration(
-                                    labelText: 'Address (Optional)',
-                                    prefixIcon:
-                                        const Icon(Ionicons.location_outline),
-                                    border: OutlineInputBorder(
-                                        borderRadius:
-                                            BorderRadius.circular(12)),
-                                  ),
+                                      labelText: 'Company Address',
+                                      prefixIcon:
+                                          const Icon(Ionicons.location_outline),
+                                      border: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(12))),
                                 ),
                                 const SizedBox(height: 16),
-                                // ✅ FIXED: Currency text field that opens a dialog
-                                GestureDetector(
-                                  onTap: () =>
-                                      _showCurrencySelectionDialog(context),
-                                  child: AbsorbPointer(
-                                    child: TextFormField(
-                                      controller: _currencyController,
-                                      decoration: InputDecoration(
-                                        labelText: 'Currency',
-                                        prefixIcon:
-                                            const Icon(Ionicons.cash_outline),
-                                        border: OutlineInputBorder(
-                                            borderRadius:
-                                                BorderRadius.circular(12)),
-                                      ),
-                                      validator: (v) => v!.isEmpty
-                                          ? 'Currency is required'
-                                          : null,
-                                    ),
+                                InputDecorator(
+                                  decoration: InputDecoration(
+                                      labelText: 'Accepted Currencies',
+                                      prefixIcon:
+                                          const Icon(Ionicons.cash_outline),
+                                      border: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(12)),
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                              horizontal: 12, vertical: 8)),
+                                  child: Wrap(
+                                    spacing: 8.0,
+                                    runSpacing: 8.0,
+                                    children: [
+                                      ..._availableCurrencies.map((currency) {
+                                        return FilterChip(
+                                          label: Text(currency),
+                                          selected: _selectedCurrencies
+                                              .contains(currency),
+                                          onSelected: (selected) {
+                                            setState(() {
+                                              if (selected) {
+                                                _selectedCurrencies
+                                                    .add(currency);
+                                              } else {
+                                                if (_selectedCurrencies.length >
+                                                    1) {
+                                                  _selectedCurrencies
+                                                      .remove(currency);
+                                                } else {
+                                                  ScaffoldMessenger.of(context)
+                                                      .showSnackBar(const SnackBar(
+                                                          content: Text(
+                                                              'At least one currency must be selected.'),
+                                                          duration: Duration(
+                                                              seconds: 2)));
+                                                }
+                                              }
+                                            });
+                                          },
+                                        );
+                                      }),
+                                      // 🔥 New Add Custom Currency Button
+                                      ActionChip(
+                                        label: const Text('+ Custom'),
+                                        backgroundColor:
+                                            brandBlue.withOpacity(0.1),
+                                        side: BorderSide.none,
+                                        labelStyle: const TextStyle(
+                                            color: brandBlue,
+                                            fontWeight: FontWeight.bold),
+                                        onPressed: _showAddCurrencyDialog,
+                                      )
+                                    ],
                                   ),
                                 ),
                                 const SizedBox(height: 24),
@@ -852,15 +1491,14 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
                                   label: Text(
                                       _isSaving ? 'SAVING...' : 'SAVE CHANGES'),
                                   style: ElevatedButton.styleFrom(
-                                    minimumSize:
-                                        const Size(double.infinity, 50),
-                                    backgroundColor:
-                                        Theme.of(context).primaryColor,
-                                    foregroundColor: Colors.white,
-                                    shape: RoundedRectangleBorder(
-                                        borderRadius:
-                                            BorderRadius.circular(12)),
-                                  ),
+                                      minimumSize:
+                                          const Size(double.infinity, 50),
+                                      backgroundColor:
+                                          Theme.of(context).primaryColor,
+                                      foregroundColor: Colors.white,
+                                      shape: RoundedRectangleBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(12))),
                                 )
                               ],
                             ),
@@ -892,5 +1530,3 @@ class PlaceholderScreen extends StatelessWidget {
     );
   }
 }
-
-// Note: _ModernTextField is no longer used and can be safely removed.

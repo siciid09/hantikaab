@@ -1,1391 +1,2168 @@
-// lib/app/screens/add_sale_page.dart
-import 'dart:async';
-import 'dart:io';
+// File: lib/app/screens/add_sale.dart
 
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:hantikaab/app/auth/authprovider.dart';
-import 'package:hantikaab/app/models/sale_transaction.dart';
-import 'package:hantikaab/app/services/firestore_service.dart';
-import 'package:hantikaab/helpers/localization_helper.dart';
-import 'package:hantikaab/app/screens/settings.dart';
-import 'package:hantikaab/app/screens/subscribtion.dart'; // <-- ADDED IMPORT
-import 'package:intl/intl.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:pdf/pdf.dart';
-import 'package:pdf/widgets.dart' as pw;
-import 'package:permission_handler/permission_handler.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:printing/printing.dart';
 import 'package:provider/provider.dart';
-import 'package:http/http.dart' as http;
+import 'package:intl/intl.dart';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
 
-// =========================================================================
-// == MAIN WIDGET: AddSalePage
-// =========================================================================
+// --- Imports for Features ---
+import 'package:url_launcher/url_launcher.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:hantikaab/app/screens/models/appmodel.dart';
+import 'package:hantikaab/app/screens/models/datamodel.dart';
+// --- Local Imports ---
+import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/models/sale_transaction.dart' hide Customer;
+import 'package:hantikaab/app/screens/settings.dart';
+import 'package:hantikaab/app/services/api_service.dart';
+import 'package:hantikaab/app/services/pdf/pdf_templates.dart';
+import 'package:hantikaab/app/pages/addpro.dart';
+
+// =============================================================================
+// 🧠 HELPER: SKELETON ROW
+// =============================================================================
+Widget _buildCommonSkeletonRow() {
+  return Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+    child: Row(
+      children: [
+        Container(
+            width: 50,
+            height: 50,
+            decoration: BoxDecoration(
+                color: Colors.grey[200],
+                borderRadius: BorderRadius.circular(8))),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(width: 150, height: 16, color: Colors.grey[200]),
+              const SizedBox(height: 8),
+              Container(width: 100, height: 12, color: Colors.grey[200]),
+            ],
+          ),
+        )
+      ],
+    ),
+  );
+}
+
+// =============================================================================
+// 🧠 LOGIC MODELS
+// =============================================================================
+
+class CartItemWrapperLocal {
+  final String id;
+  final String productId;
+  final String productName;
+  double qty;
+  double price;
+  double discount;
+  final double costPrice;
+  final int maxStock;
+  bool isManualPrice;
+  Map<String, String>? selectedVariants;
+  final String warehouseName;
+  double taxAmount;
+  double fxAmount;
+
+  CartItemWrapperLocal({
+    required this.id,
+    required this.productId,
+    required this.productName,
+    required this.qty,
+    required this.price,
+    required this.discount,
+    required this.costPrice,
+    required this.maxStock,
+    this.isManualPrice = false,
+    this.selectedVariants,
+    this.warehouseName = 'Main',
+    this.taxAmount = 0.0,
+    this.fxAmount = 0.0,
+  });
+
+  double get total =>
+      ((price * qty) * (1 - (discount / 100))) + taxAmount + fxAmount;
+}
+
+class CustomerWrapper {
+  String id;
+  String name;
+  String phone;
+  String? address;
+  String? notes;
+
+  CustomerWrapper({
+    required this.id,
+    required this.name,
+    required this.phone,
+    this.address,
+    this.notes,
+  });
+}
+
+// =============================================================================
+// 🛒 MAIN SCREEN
+// =============================================================================
 
 class AddSalePage extends StatefulWidget {
-  const AddSalePage({super.key});
+  // --- NEW: Accept Pre-selected items from Inventory ---
+  final List<Product>? preSelectedProducts;
+
+  const AddSalePage({super.key, this.preSelectedProducts});
 
   @override
   State<AddSalePage> createState() => _AddSalePageState();
 }
 
 class _AddSalePageState extends State<AddSalePage> {
-  final _formKey = GlobalKey<FormState>();
+  // --- Services ---
+  late ApiService _apiService;
+  late StoreSettings _storeSettings;
+  bool _isInitialized = false;
+  bool _isLoading = false;
+
+  // --- State ---
   late SaleTransaction _transaction;
-  bool _isSaving = false;
-  bool _isInitialized = false; // <-- To handle initialization state
-  StoreSettings _storeSettings = StoreSettings();
-  LocalizationHelper _localizationHelper = LocalizationHelper('en');
+  final List<CartItemWrapperLocal> _cartItems = [];
+  String? _loadedDraftId;
 
-  final _productNameController = TextEditingController();
-  final _quantityController = TextEditingController(text: '1');
-  final _priceController = TextEditingController();
-  final _customerNameController = TextEditingController();
-  final _customerPhoneController = TextEditingController();
-  final _customerWhatsappController = TextEditingController();
-  final _amountPaidController = TextEditingController();
-  final _descriptionController = TextEditingController();
+  // Defaults to Walk-in
+  CustomerWrapper? _selectedCustomer = CustomerWrapper(
+      id: 'walkin', name: 'Walk-in Customer', phone: '', address: null);
+
+  DateTime _selectedDate = DateTime.now();
   final _notesController = TextEditingController();
-  final _paymentMethodNotesController = TextEditingController();
-  final Map<String, TextEditingController> _paymentAmountControllers = {};
 
-  late FirestoreService _firestoreService;
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
-  late String _currentStoreId;
-  late String _currentUserId;
-  late String _currentUserName;
+  final Map<String, TextEditingController> _paymentControllers = {};
 
-  double get _displayTotalAmount {
-    final existingTotal = _transaction.totalAmount;
-    final pendingQty = double.tryParse(_quantityController.text) ?? 0.0;
-    final pendingPrice = double.tryParse(_priceController.text) ?? 0.0;
-    final pendingTotal = pendingQty * pendingPrice;
-    return existingTotal + pendingTotal;
+  // --- Theme ---
+  final Color _primaryColor = Colors.amber;
+  final Color _accentColor = Colors.amberAccent;
+  final Color _surfaceColor = Colors.white;
+  final Color _backgroundColor = const Color(0xFFF5F7FA);
+
+  // --- Payment Methods ---
+  final Map<String, String> _paymentLabels = {
+    'CASH': 'Cash (Kaash)',
+    'BANK': 'Bank Transfer',
+    'ZAAD': 'ZAAD',
+    'EDAHAB': 'E-Dahab',
+    'EVC_PLUS': 'EVC Plus',
+    'SAHAL': 'Sahal (Golis)',
+    'SOMNET': 'Somnet',
+    'E_BIRR': 'E-Birr',
+    'M_PESA': 'M-Pesa',
+    'AIRTEL_MONEY': 'Airtel Money',
+    'OTHER': 'Other',
+  };
+
+  // 🔥 FIX: SYNCED WITH INC_EXP.DART (All Methods Included)
+  final Map<String, List<String>> _paymentMethodsByCurrency = {
+    'USD': [
+      'CASH',
+      'BANK',
+      'ZAAD',
+      'EDAHAB',
+      'SOMNET',
+      'EVC_PLUS',
+      'SAHAL',
+      'OTHER'
+    ],
+    'SOS': ['CASH', 'BANK', 'EVC_PLUS', 'OTHER'], // Added EVC_PLUS
+    'SLSH': ['CASH', 'BANK', 'EDAHAB', 'ZAAD', 'OTHER'],
+    'BIRR': ['CASH', 'BANK', 'E_BIRR', 'OTHER'],
+    'ETB': ['CASH', 'BANK', 'E_BIRR', 'OTHER'],
+    'KSH': ['CASH', 'BANK', 'M_PESA', 'AIRTEL_MONEY', 'OTHER'], // Added M_PESA
+    'KES': ['CASH', 'BANK', 'M_PESA', 'AIRTEL_MONEY', 'OTHER'],
+    'EUR': ['CASH', 'BANK', 'OTHER'],
+  };
+
+  // --- Computations ---
+  double _roundTwoDecimals(double value) => (value * 100).roundToDouble() / 100;
+  double get _itemsSubtotal =>
+      _cartItems.fold(0.0, (sum, item) => sum + item.total);
+  double get _displayTotalAmount => _roundTwoDecimals(_itemsSubtotal);
+  double get _totalPaid {
+    double sum = 0.0;
+    _paymentControllers.forEach((key, ctrl) {
+      sum += double.tryParse(ctrl.text) ?? 0.0;
+    });
+    return _roundTwoDecimals(sum);
   }
 
-  double get _displayAmountToPay {
-    switch (_transaction.paymentType) {
-      case 'dhamaan':
-        return _displayTotalAmount;
-      case 'badh':
-        return double.tryParse(_amountPaidController.text) ?? 0.0;
-      default:
-        return 0.0;
+  double get _debtRemaining =>
+      _roundTwoDecimals(_displayTotalAmount - _totalPaid);
+  bool get _isOverpaid => _totalPaid > _displayTotalAmount + 0.01;
+  bool get _isCurrencyLocked => _cartItems.isNotEmpty;
+
+  // --- NAVIGATION ---
+  Future<void> _navigateAndCreateProduct({String? initialName}) async {
+    final result = await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => const AddProductScreen(returnAfterSave: true),
+      ),
+    );
+
+    if (result != null && result is Map<String, dynamic>) {
+      try {
+        final newProduct = Product.fromJson(result);
+        _checkAndAddProduct(newProduct);
+      } catch (e) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text("Error adding product: $e"),
+            backgroundColor: Colors.red));
+      }
     }
-  }
-
-  // lib/app/screens/add_sale_page.dart
-
-// ...
-  double get _displayDebtAmount {
-    final total = _displayTotalAmount;
-    final paid = _displayAmountToPay;
-    final debt = total - paid;
-    // Ensure the debt amount is never negative
-    return debt < 0 ? 0.0 : debt;
-  }
-// ...
-
-  @override
-  void initState() {
-    super.initState();
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (!_isInitialized) {
-      final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
-      _currentStoreId = authProvider.storeId ?? '';
-      _currentUserId = authProvider.userId ?? '';
-      _currentUserName = authProvider.user?.name ?? 'Unknown User';
-      _firestoreService = FirestoreService(
-        storeId: _currentStoreId,
-        userId: _currentUserId,
-        userName: _currentUserName,
-      );
-      _fetchSettingsAndInitialize();
+      _apiService = Provider.of<ApiService>(context, listen: false);
+      _fetchSettings();
     }
   }
 
-  Future<void> _fetchSettingsAndInitialize() async {
-    // in add_sale.dart
-    final settingsService =
-        SettingsService(storeId: _currentStoreId); // Correct
-    final settings = await settingsService.settingsStream.first;
+  Future<void> _fetchSettings() async {
+    try {
+      final settings = await _apiService.getSettings();
+      if (mounted) {
+        setState(() {
+          _storeSettings = settings;
+          _initializeTransaction();
 
-    if (mounted) {
-      setState(() {
-        _storeSettings = settings;
-        _localizationHelper = LocalizationHelper(settings.language);
-        _initializeTransaction();
-        _isInitialized = true;
-      });
+          // --- NEW: Process Incoming Products from Inventory ---
+          if (widget.preSelectedProducts != null &&
+              widget.preSelectedProducts!.isNotEmpty) {
+            _loadPreSelectedItems();
+          }
+          // ----------------------------------------------------
+
+          _isInitialized = true;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _storeSettings = StoreSettings();
+          _initializeTransaction();
+
+          // --- NEW: Fallback Process Incoming Products from Inventory ---
+          if (widget.preSelectedProducts != null &&
+              widget.preSelectedProducts!.isNotEmpty) {
+            _loadPreSelectedItems();
+          }
+          // -------------------------------------------------------------
+
+          _isInitialized = true;
+        });
+      }
     }
-  }
-
-  @override
-  void dispose() {
-    _productNameController.dispose();
-    _quantityController.dispose();
-    _priceController.dispose();
-    _customerNameController.dispose();
-    _customerPhoneController.dispose();
-    _customerWhatsappController.dispose();
-    _amountPaidController.dispose();
-    _descriptionController.dispose();
-    _notesController.dispose();
-    _paymentMethodNotesController.dispose();
-    _disposePaymentAmountControllers();
-    super.dispose();
-  }
-
-  void _disposePaymentAmountControllers() {
-    _paymentAmountControllers.forEach((_, controller) => controller.dispose());
-    _paymentAmountControllers.clear();
   }
 
   void _initializeTransaction() {
     _transaction = SaleTransaction(
-      storeId: _currentStoreId,
+      storeId: '',
       currency: _storeSettings.currencies.isNotEmpty
           ? _storeSettings.currencies.first
           : 'USD',
-      createdAt: Timestamp.now(),
+      createdAt: Timestamp.fromDate(_selectedDate),
       items: [],
       paymentDetails: [],
     );
   }
 
-  String _formatCurrency(double amount) {
-    final currency = _transaction.currency;
-    if (currency == 'USD') {
-      return NumberFormat.currency(locale: 'en_US', symbol: '\$')
-          .format(amount);
-    } else if (currency == 'SLSH') {
-      return 'SLSH ${NumberFormat('#,##0', 'en_US').format(amount)}';
-    } else {
-      return '$currency ${NumberFormat('#,##0.00', 'en_US').format(amount)}';
+  // --- NEW: Helper to convert Products to Cart Items ---
+  void _loadPreSelectedItems() {
+    for (var product in widget.preSelectedProducts!) {
+      // 1. Skip if out of stock (Optional logic, currently allows it but warns elsewhere)
+      // if (product.quantity <= 0) continue;
+
+      // 2. Get price based on the initialized transaction currency
+      // Uses the currency set in _initializeTransaction from settings
+      double price =
+          (product.salePrices[_transaction.currency] as num?)?.toDouble() ??
+              0.0;
+      double cost = (product.costPrices['USD'] as num?)?.toDouble() ?? 0.0;
+
+      // 3. Add to cart
+      _cartItems.add(CartItemWrapperLocal(
+          id:
+              "${DateTime.now().millisecondsSinceEpoch}_${product.id}", // Unique ID
+          productId: product.id,
+          productName: product.name,
+          qty: 1.0, // Default to 1
+          price: price,
+          discount: 0.0,
+          maxStock: product.quantity,
+          costPrice: cost,
+          warehouseName: product.warehouseName ?? 'Main',
+          isManualPrice:
+              price <= 0, // Mark as manual if price is 0 so user notices
+          selectedVariants:
+              null // Defaults (variants handled if user manually adds via search)
+          ));
     }
   }
 
-  void _resetForm() {
-    setState(() {
-      _formKey.currentState?.reset();
-      _productNameController.clear();
-      _quantityController.text = '1';
-      _priceController.clear();
-      _customerNameController.clear();
-      _customerPhoneController.clear();
-      _customerWhatsappController.clear();
-      _amountPaidController.clear();
-      _descriptionController.clear();
-      _notesController.clear();
-      _paymentMethodNotesController.clear();
-      _disposePaymentAmountControllers();
-      _initializeTransaction();
-    });
-  }
+  // ===========================================================================
+  // 💾 SAVE & PROCESS (UPDATED WITH LOGGED-IN USER & LOWERCASE SEARCH)
+  // ===========================================================================
 
-  void _addNewLineItem() {
-    if (_productNameController.text.isEmpty || _priceController.text.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(_localizationHelper.translate('enter product and price')),
-        backgroundColor: Colors.orange,
-      ));
-      return;
-    }
-    setState(() {
-      final newItem = LineItem(
-        productName: _productNameController.text,
-        quantity: double.tryParse(_quantityController.text) ?? 1.0,
-        pricePerUnit: double.tryParse(_priceController.text) ?? 0.0,
-      );
-      _transaction.items.insert(0, newItem);
-      _updatePaymentDetailsOnItemChange();
-      _productNameController.clear();
-      _quantityController.text = '1';
-      _priceController.clear();
-      FocusScope.of(context).unfocus();
-    });
-  }
+  Future<void> _processSale({bool print = false}) async {
+    // 1. Validations
+    if (_cartItems.isEmpty) return _showSnack("Cart is empty!", Colors.red);
+    if (_isOverpaid)
+      return _showSnack("Error: Overpayment not allowed.", Colors.red);
+    if (_selectedCustomer == null)
+      return _showSnack("Please select or create a customer.", Colors.red);
 
-  void _deleteLineItem(int index) {
-    setState(() {
-      _transaction.items.removeAt(index);
-      _updatePaymentDetailsOnItemChange();
-    });
-  }
+    // 2. Debt Popup Check
+    if (_debtRemaining > 0) {
+      bool isWalkIn = _selectedCustomer!.id == 'walkin' ||
+          _selectedCustomer!.name.contains('Walk-in');
+      bool noPhone = _selectedCustomer!.phone.isEmpty;
 
-  void _updatePaymentDetailsOnItemChange() {
-    if (_transaction.paymentDetails.length == 1) {
-      final detail = _transaction.paymentDetails.first;
-      final methodKey = detail.keys.first;
-      if (methodKey != 'si kale') {
-        final amountToPay = _transaction.amountToPay;
-        _paymentAmountControllers[methodKey]?.text =
-            amountToPay > 0 ? amountToPay.toStringAsFixed(2) : '';
-        detail[methodKey] = amountToPay;
+      if (isWalkIn || noPhone) {
+        _showDebtCustomerInputSheet();
+        return;
       }
     }
+
+    if (_totalPaid > 0 && _paymentControllers.isEmpty) {
+      return _showSnack("Please select a payment method.", Colors.red);
+    }
+
+    // 3. Start Loading
+    setState(() => _isLoading = true);
+
+    // --- 🔥 FIX: GET LOGGED-IN USER INFO ROBUSTLY ---
+    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+    final currentUser = authProvider.user;
+
+    // Fallback logic to ensure we don't save "Unknown"
+    String staffName = 'Unknown Staff';
+    if (currentUser != null) {
+      if (currentUser.name != null && currentUser.name!.isNotEmpty) {
+        staffName = currentUser.name!;
+      } else if (currentUser.email != null) {
+        staffName = currentUser.email!;
+      } else {
+        staffName = 'Staff (${currentUser.uid.substring(0, 4)})';
+      }
+    }
+    // ---------------------------------------
+
+    // Check Temporary Customer
+    if (_selectedCustomer!.id.startsWith('new_')) {
+      try {
+        final newRealCustomer = await _apiService.createCustomer({
+          'name': _selectedCustomer!.name,
+          'phone': _selectedCustomer!.phone,
+          'address': _selectedCustomer!.address,
+          'notes': 'Created during Sale',
+          // 🔥 FIX: Auto-save lowercase name for future searches
+          'searchName': _selectedCustomer!.name.toLowerCase(),
+        });
+
+        setState(() {
+          _selectedCustomer = CustomerWrapper(
+              id: newRealCustomer.id,
+              name: newRealCustomer.name,
+              phone: newRealCustomer.phone,
+              address: newRealCustomer.address);
+        });
+      } catch (e) {
+        setState(() => _isLoading = false);
+        return _showSnack("Failed to create new customer: $e", Colors.red);
+      }
+    }
+
+    // 4. Build Transaction
+    _transaction.items = _cartItems
+        .map((item) => LineItemWrapper(
+              productId: item.productId,
+              productName: item.productName,
+              quantity: item.qty,
+              pricePerUnit: item.price,
+              discount: item.discount,
+              isManualPrice: item.isManualPrice,
+              selectedVariants: item.selectedVariants,
+              warehouseName: item.warehouseName,
+              costPrice: item.costPrice,
+            ))
+        .toList();
+
+    _transaction.customerName = _selectedCustomer!.name;
+    _transaction.customerId = _selectedCustomer!.id;
+    _transaction.customerPhone = _selectedCustomer!.phone;
+    _transaction.customerAddress = _selectedCustomer!.address;
+    _transaction.amountPaid = _totalPaid;
+    _transaction.notes = _notesController.text;
+    _transaction.createdAt = Timestamp.fromDate(_selectedDate);
+
+    // 🔥 ATTACH STAFF INFO HERE
+    _transaction.salesperson = staffName;
+
+    if (_debtRemaining <= 0.01) {
+      _transaction.paymentStatus = 'paid';
+    } else if (_totalPaid > 0) {
+      _transaction.paymentStatus = 'partial';
+    } else {
+      _transaction.paymentStatus = 'unpaid';
+    }
+
+    List<Map<String, dynamic>> paymentLines = [];
+    _paymentControllers.forEach((method, ctrl) {
+      double amount = double.tryParse(ctrl.text) ?? 0.0;
+      if (amount > 0) {
+        paymentLines.add({
+          'method': method,
+          'amount': amount,
+          'currency': _transaction.currency,
+          'valueInInvoiceCurrency': amount
+        });
+      }
+    });
+    _transaction.paymentDetails = paymentLines;
+
+    // 5. Send Sale to API
+    try {
+      final response = await _apiService.saveSaleTransaction(_transaction);
+      final saleId = response['id'] ?? 'unknown_id';
+      final invoiceId = response['invoiceId'] ?? 'INV';
+
+      if (_loadedDraftId != null) {
+        await _apiService.deleteDraft(_loadedDraftId!);
+      }
+
+      if (mounted) {
+        _showSaleSuccessDialog(saleId, invoiceId);
+      }
+    } catch (e) {
+      _showSnack("Error: $e", Colors.red);
+      setState(() => _isLoading = false);
+    }
   }
 
-  // ============== NEW UPGRADE DIALOG =================
-  void _showUpgradeDialog() {
+  // ===========================================================================
+  // 🔥 MODERN SALE PREVIEW / SUCCESS MODAL
+  // ===========================================================================
+
+  void _showSaleSuccessDialog(String saleId, String invoiceId) {
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Text(_localizationHelper.translate('trial_ended_title')),
-        content: Text(_localizationHelper.translate('trial_ended_message')),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: Text(_localizationHelper.translate('cancel')),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.of(ctx).pop(); // Close dialog
-              Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => const SubscriptionScreen(),
-              ));
-            },
-            child: Text(_localizationHelper.translate('upgrade_now')),
-          ),
-        ],
-      ),
-    );
-  }
-  // ======================================================
-
-  Future<void> _saveSale() async {
-    // ============== MODIFIED: SUBSCRIPTION CHECK ADDED HERE ==============
-    // ============== MODIFIED: SUBSCRIPTION CHECK ADDED HERE ==============
-    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
-
-    // CORRECTED: Use a boolean getter that likely exists on your provider
-    // to check if the subscription is paid or the trial is still valid.
-    if (!authProvider.isSubscriptionActive) {
-      _showUpgradeDialog();
-      return; // Stop the function if subscription is not active
-    }
-    // ====================================================================
-
-    FocusScope.of(context).unfocus();
-
-    if (_productNameController.text.isNotEmpty &&
-        _priceController.text.isNotEmpty) {
-      _addNewLineItem();
-    }
-
-    await Future.delayed(const Duration(milliseconds: 50));
-
-    if (!_formKey.currentState!.validate()) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(_localizationHelper.translate('fill required fields')),
-        backgroundColor: Colors.red,
-      ));
-      return;
-    }
-    if (_transaction.items.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(_localizationHelper.translate('add at least one item')),
-        backgroundColor: Colors.red,
-      ));
-      return;
-    }
-
-    _transaction.customerName = _customerNameController.text;
-    _transaction.customerPhone = _customerPhoneController.text;
-    _transaction.customerWhatsapp = _customerWhatsappController.text.isEmpty
-        ? null
-        : _customerWhatsappController.text;
-    _transaction.description = _descriptionController.text.isEmpty
-        ? null
-        : _descriptionController.text;
-    _transaction.notes =
-        _notesController.text.isEmpty ? null : _notesController.text;
-    _transaction.paymentMethodNotes = _paymentMethodNotesController.text.isEmpty
-        ? null
-        : _paymentMethodNotesController.text;
-    _transaction.amountPaid = double.tryParse(_amountPaidController.text);
-
-    setState(() => _isSaving = true);
-    try {
-      final saleId = await _firestoreService.saveSaleTransaction(_transaction);
-      _transaction.saleId = saleId; // Assign the returned saleId
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-            content:
-                Text(_localizationHelper.translate('sale saved successfully'))),
-      );
-      final storeDoc =
-          await _firestore.collection('stores').doc(_currentStoreId).get();
-      final storeDetails = storeDoc.data() ?? {};
-      if (mounted) {
-        _showInvoiceGenerationPopup(context, _transaction, storeDetails);
-      }
-      _resetForm();
-    } catch (e) {
-      print("Error saving sale: $e");
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Kaydinta way fashilantay: $e')),
-      );
-    } finally {
-      if (mounted) {
-        setState(() => _isSaving = false);
-      }
-    }
-  }
-
-  Future<List<String>> _fetchProductNames(String query) async {
-    if (_currentStoreId.isEmpty) return [];
-    List<String> productNames = [];
-    try {
-      final querySnapshot = await _firestore
-          .collection('products')
-          .where('storeId', isEqualTo: _currentStoreId)
-          .orderBy('name')
-          .startAt([query.toLowerCase()])
-          .endAt(['${query.toLowerCase()}\uf8ff'])
-          .limit(10)
-          .get();
-      productNames = querySnapshot.docs
-          .map((doc) => doc.data()['name'] as String)
-          .toList();
-    } catch (e) {
-      print("Error fetching product names: $e");
-    }
-    return productNames;
-  }
-
-  Future<void> _fetchProductPrice(String productName) async {
-    if (_currentStoreId.isEmpty) return;
-    try {
-      final querySnapshot = await _firestore
-          .collection('products')
-          .where('storeId', isEqualTo: _currentStoreId)
-          .where('name', isEqualTo: productName)
-          .limit(1)
-          .get();
-      if (querySnapshot.docs.isNotEmpty) {
-        final data = querySnapshot.docs.first.data();
-        final price = (data['salePrice'] as num?)?.toDouble() ?? 0.0;
-        _priceController.text = price.toString();
-        setState(() {});
-      }
-    } catch (e) {
-      print("Error fetching product price: $e");
-    }
-  }
-
-  Future<void> _showInvoiceGenerationPopup(BuildContext context,
-      SaleTransaction transaction, Map<String, dynamic> storeDetails) async {
-    await showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(_localizationHelper.translate('generate invoice_q')),
-        content:
-            Text(_localizationHelper.translate('generate invoice for sale')),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text(_localizationHelper.translate('no thanks'))),
-          ElevatedButton(
-            onPressed: () async {
-              Navigator.pop(context);
-              // Create the invoice record in Firestore first
-              await _firestoreService.createInvoiceFromSale(transaction);
-              // Then generate and show the PDF
-              _generateAndShowPdf(transaction, storeDetails);
-            },
-            child: Text(_localizationHelper.translate('yes_generate')),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _generateAndShowPdf(
-      SaleTransaction transaction, Map<String, dynamic> storeDetails) async {
-    final pdf = pw.Document();
-    final String companyName = storeDetails['name'] ?? 'Hanti-kaab Business';
-    final String companyPhone = storeDetails['phone'] ?? 'N/A';
-    final String companyAddress =
-        storeDetails['address'] ?? 'Hargeisa, Somalia';
-
-    final theme = pw.ThemeData.withFont(
-      base: await PdfGoogleFonts.poppinsRegular(),
-      bold: await PdfGoogleFonts.poppinsBold(),
-    );
-
-    pw.ImageProvider? logoImage;
-    if (_storeSettings.logoUrl != null) {
-      try {
-        final response = await http.get(Uri.parse(_storeSettings.logoUrl!));
-        if (response.statusCode == 200) {
-          logoImage = pw.MemoryImage(response.bodyBytes);
-        }
-      } catch (e) {
-        print("Error fetching logo for PDF: $e");
-      }
-    }
-
-    pw.Widget _buildLogo() {
-      if (logoImage != null) {
-        return pw.Image(logoImage,
-            width: 50, height: 50, fit: pw.BoxFit.contain);
-      }
-      final String letter =
-          companyName.isNotEmpty ? companyName[0].toUpperCase() : 'B';
-      return pw.Container(
-        width: 50,
-        height: 50,
-        decoration: const pw.BoxDecoration(
-          color: PdfColors.blue700,
-          shape: pw.BoxShape.circle,
-        ),
-        child: pw.Center(
-          child: pw.Text(
-            letter,
-            style: pw.TextStyle(
-              color: PdfColors.white,
-              fontSize: 24,
-              fontWeight: pw.FontWeight.bold,
+      barrierDismissible: false,
+      builder: (context) {
+        return Dialog(
+          backgroundColor: Colors.transparent,
+          insetPadding: const EdgeInsets.all(16),
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 400),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(24),
             ),
-          ),
-        ),
-      );
-    }
-
-    pdf.addPage(
-      pw.Page(
-        theme: theme,
-        pageFormat: PdfPageFormat.a4,
-        build: (pw.Context context) {
-          return pw.Column(
-            crossAxisAlignment: pw.CrossAxisAlignment.start,
-            children: [
-              pw.Row(
-                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                crossAxisAlignment: pw.CrossAxisAlignment.start,
-                children: [
-                  pw.Column(
-                    crossAxisAlignment: pw.CrossAxisAlignment.start,
-                    children: [
-                      _buildLogo(),
-                      pw.SizedBox(height: 12),
-                      pw.Text(
-                        companyName,
-                        style: pw.TextStyle(
-                            fontWeight: pw.FontWeight.bold, fontSize: 16),
-                      ),
-                      pw.SizedBox(height: 4),
-                      pw.Text(companyAddress),
-                    ],
-                  ),
-                  pw.Column(
-                    crossAxisAlignment: pw.CrossAxisAlignment.end,
-                    children: [
-                      pw.Text(
-                        'INVOICE',
-                        style: pw.TextStyle(
-                            fontWeight: pw.FontWeight.bold,
-                            fontSize: 32,
-                            color: PdfColors.black),
-                      ),
-                      pw.SizedBox(height: 8),
-                      // === COMPANY INFO MOVED HERE ===
-                      pw.Text(companyName,
-                          style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-                      pw.Text(companyPhone),
-                      pw.SizedBox(height: 12),
-                      pw.Text(
-                        'Invoice No: #${transaction.saleId?.substring(0, 8) ?? 'N/A'}',
-                        style: const pw.TextStyle(color: PdfColors.grey700),
-                      ),
-                      pw.Text(
-                        'Date: ${DateFormat('dd MMMM, yyyy').format(transaction.createdAt.toDate())}',
-                        style: const pw.TextStyle(color: PdfColors.grey700),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-              pw.SizedBox(height: 40),
-              pw.Column(
-                crossAxisAlignment: pw.CrossAxisAlignment.start,
-                children: [
-                  pw.Text('INVOICE TO:',
-                      style: pw.TextStyle(
-                          fontWeight: pw.FontWeight.bold,
-                          color: PdfColors.grey700)),
-                  pw.SizedBox(height: 8),
-                  pw.Text(transaction.customerName,
-                      style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-                  pw.Text(transaction.customerPhone),
-                ],
-              ),
-              pw.SizedBox(height: 30),
-              pw.Table.fromTextArray(
-                headerStyle: pw.TextStyle(
-                    fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                headerDecoration:
-                    const pw.BoxDecoration(color: PdfColors.blue700),
-                cellAlignments: {
-                  0: pw.Alignment.centerLeft,
-                  1: pw.Alignment.center,
-                  2: pw.Alignment.centerRight,
-                  3: pw.Alignment.centerRight,
-                },
-                cellPadding:
-                    const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                headers: ['DESCRIPTION', 'QTY', 'PRICE', 'TOTAL'],
-                data: transaction.items
-                    .map((item) => [
-                          item.productName,
-                          item.quantity.toStringAsFixed(0),
-                          _formatCurrency(item.pricePerUnit),
-                          _formatCurrency(item.itemTotal),
-                        ])
-                    .toList(),
-              ),
-              pw.Divider(color: PdfColors.grey400, height: 1),
-              pw.SizedBox(height: 20),
-              pw.Row(
-                mainAxisAlignment: pw.MainAxisAlignment.end,
-                children: [
-                  pw.SizedBox(
-                    width: 250,
-                    child: pw.Column(
-                      crossAxisAlignment: pw.CrossAxisAlignment.start,
-                      children: [
-                        pw.Row(
-                          mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                          children: [
-                            pw.Text('SUBTOTAL:',
-                                style: const pw.TextStyle(
-                                    color: PdfColors.grey700)),
-                            pw.Text(_formatCurrency(transaction.totalAmount)),
-                          ],
-                        ),
-                        pw.Divider(),
-                        pw.Row(
-                          mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                          children: [
-                            pw.Text('AMOUNT PAID:',
-                                style: const pw.TextStyle(
-                                    color: PdfColors.grey700)),
-                            pw.Text(_formatCurrency(transaction.amountToPay)),
-                          ],
-                        ),
-                        pw.SizedBox(height: 10),
-                        pw.Container(
-                          padding: const pw.EdgeInsets.all(8),
-                          color: PdfColors.blue700,
-                          child: pw.Row(
-                            mainAxisAlignment:
-                                pw.MainAxisAlignment.spaceBetween,
-                            children: [
-                              pw.Text('GRAND TOTAL (AMOUNT DUE):',
-                                  style: pw.TextStyle(
-                                      fontWeight: pw.FontWeight.bold,
-                                      color: PdfColors.white)),
-                              pw.Text(_formatCurrency(transaction.debtAmount),
-                                  style: pw.TextStyle(
-                                      fontWeight: pw.FontWeight.bold,
-                                      color: PdfColors.white)),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              pw.Spacer(),
-              pw.Row(
-                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                crossAxisAlignment: pw.CrossAxisAlignment.end,
-                children: [
-                  pw.Expanded(
-                    child: pw.Column(
-                      crossAxisAlignment: pw.CrossAxisAlignment.start,
-                      children: [
-                        pw.Text('TERMS & CONDITIONS',
-                            style: pw.TextStyle(
-                                fontWeight: pw.FontWeight.bold,
-                                color: PdfColors.grey700)),
-                        pw.SizedBox(height: 4),
-                        pw.Text(
-                            '1. All sales are final. Please check goods upon receipt.',
-                            style: const pw.TextStyle(fontSize: 9)),
-                        pw.Text(
-                            '2. Interest will be charged on overdue accounts.',
-                            style: const pw.TextStyle(fontSize: 9)),
-                      ],
-                    ),
-                  ),
-                  pw.SizedBox(width: 20),
-                  pw.Column(
-                    children: [
-                      pw.Container(
-                        width: 150,
-                        height: 1,
-                        color: PdfColors.black,
-                      ),
-                      pw.SizedBox(height: 4),
-                      pw.Text('Authorized Signature'),
-                    ],
-                  ),
-                ],
-              ),
-              pw.SizedBox(height: 20),
-              pw.Center(
-                child: pw.Text('Thank you for your business!',
-                    style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-
-    Future<void> saveAndLaunchFile(List<int> bytes, String fileName) async {
-      try {
-        var status = await Permission.storage.status;
-        if (!status.isGranted) {
-          await Permission.storage.request();
-        }
-
-        final dir = await getDownloadsDirectory();
-        if (dir != null) {
-          final file = File('${dir.path}/$fileName');
-          await file.writeAsBytes(bytes);
-
-          ScaffoldMessenger.of(this.context).showSnackBar(
-            SnackBar(content: Text('Downloaded to ${file.path}')),
-          );
-        } else {
-          ScaffoldMessenger.of(this.context).showSnackBar(
-            const SnackBar(content: Text('Could not find downloads directory')),
-          );
-        }
-      } catch (e) {
-        ScaffoldMessenger.of(this.context).showSnackBar(
-          SnackBar(content: Text('Error downloading file: $e')),
-        );
-      }
-    }
-
-    await showModalBottomSheet(
-      context: this.context,
-      isScrollControlled: true,
-      builder: (BuildContext context) {
-        return DraggableScrollableSheet(
-          initialChildSize: 0.9,
-          minChildSize: 0.5,
-          expand: false,
-          builder: (BuildContext context, ScrollController scrollController) {
-            return Scaffold(
-              appBar: AppBar(
-                title: Text(_localizationHelper.translate('invoice_preview'),
-                    style: GoogleFonts.poppins(
-                        fontSize: 20, fontWeight: FontWeight.bold)),
-                actions: [
-                  IconButton(
-                    icon: const Icon(Icons.download),
-                    tooltip: 'Download PDF',
-                    onPressed: () async {
-                      final bytes = await pdf.save();
-                      final fileName =
-                          'Invoice-${transaction.saleId?.substring(0, 8) ?? 'file'}.pdf';
-                      await saveAndLaunchFile(bytes, fileName);
-                    },
-                  ),
-                ],
-              ),
-              body: PdfPreview(
-                build: (format) => pdf.save(),
-                allowSharing: true,
-                allowPrinting: true,
-                canChangePageFormat: false,
-                canDebug: false,
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-  Future<bool> _onWillPop() async {
-    if ((_transaction.items.isNotEmpty ||
-            _productNameController.text.isNotEmpty) &&
-        !_isSaving) {
-      final shouldPop = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(_localizationHelper.translate('are_you_sure_q'),
-              style: GoogleFonts.poppins()),
-          content: Text(
-              _localizationHelper.translate('unsaved_changes_warning'),
-              style: GoogleFonts.poppins()),
-          actions: <Widget>[
-            TextButton(
-                onPressed: () => Navigator.of(context).pop(false),
-                child: Text(_localizationHelper.translate('no_stay'),
-                    style: GoogleFonts.poppins())),
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: Text(_localizationHelper.translate('yes_exit'),
-                  style: GoogleFonts.poppins(color: Colors.red)),
-            ),
-          ],
-        ),
-      );
-      return shouldPop ?? false;
-    }
-    return true;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (!_isInitialized) {
-      return Scaffold(
-        appBar: AppBar(
-          title: Text(_localizationHelper.translate('new_sale'),
-              style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
-        ),
-        body: const Center(child: CircularProgressIndicator()),
-      );
-    }
-
-    final primaryColor = Theme.of(context).primaryColor;
-    final isKeyboardVisible = MediaQuery.of(context).viewInsets.bottom > 0;
-
-    return WillPopScope(
-      onWillPop: _onWillPop,
-      child: Scaffold(
-        appBar: AppBar(
-          title: Text(_localizationHelper.translate('new_sale'),
-              style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
-          leading: IconButton(
-            icon: const Icon(Ionicons.arrow_back_outline),
-            onPressed: () async {
-              if (await _onWillPop()) {
-                Navigator.of(context).pop();
-              }
-            },
-          ),
-        ),
-        body: Form(
-          key: _formKey,
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(16.0, 16.0, 16.0, 120.0),
-            children: [
-              _buildSectionHeader(
-                  '1. ${_localizationHelper.translate('customer')}',
-                  Ionicons.person_outline),
-              _buildCustomerSection(),
-              const SizedBox(height: 24),
-              _buildSectionHeader(
-                  '2. ${_localizationHelper.translate('products')}',
-                  Ionicons.cart_outline),
-              _buildLineItemsSection(),
-              const SizedBox(height: 24),
-              _buildSectionHeader(
-                  '3. ${_localizationHelper.translate('payment')}',
-                  Ionicons.wallet_outline),
-              _buildPaymentSection(),
-              const SizedBox(height: 24),
-              _buildSectionHeader(
-                  '4. ${_localizationHelper.translate('Xog dheeraad ah ikhtiyaar')}',
-                  Ionicons.document_text_outline),
-              _buildNotesSection(),
-            ],
-          ),
-        ),
-        floatingActionButton: Visibility(
-          visible: !isKeyboardVisible,
-          child: FloatingActionButton.extended(
-            onPressed: _isSaving ? null : _saveSale,
-            label: Text(
-                _isSaving
-                    ? _localizationHelper.translate('saving')
-                    : _localizationHelper.translate('save_sale'),
-                style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
-            icon: _isSaving
-                ? Container(
-                    width: 24,
-                    height: 24,
-                    padding: const EdgeInsets.all(2.0),
-                    child: const CircularProgressIndicator(
-                        color: Colors.white, strokeWidth: 3))
-                : const Icon(Ionicons.save_outline),
-            backgroundColor: primaryColor,
-          ),
-        ),
-        floatingActionButtonLocation: FloatingActionButtonLocation.centerFloat,
-      ),
-    );
-  }
-
-  Widget _buildSectionHeader(String title, IconData icon) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8.0),
-      child: Row(
-        children: [
-          Icon(icon, color: Theme.of(context).primaryColor, size: 20),
-          const SizedBox(width: 8),
-          Text(title,
-              style: GoogleFonts.poppins(
-                  fontSize: 18, fontWeight: FontWeight.w600)),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildCustomerSection() {
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          children: [
-            _buildTextField(
-              controller: _customerNameController,
-              label: _localizationHelper.translate('Magaca macmiilka'),
-              hint: _localizationHelper.translate('Magaca macmiilka'),
-              validator: (v) => (v == null || v.isEmpty)
-                  ? _localizationHelper.translate('name is required')
-                  : null,
-            ),
-            const SizedBox(height: 12),
-            _buildTextField(
-              controller: _customerPhoneController,
-              label: _localizationHelper.translate('lambarka macmiiilka'),
-              hint: _localizationHelper.translate('enter phone number'),
-              keyboardType: TextInputType.phone,
-              validator: (v) => (v == null || v.isEmpty)
-                  ? _localizationHelper.translate('phone is required')
-                  : null,
-            ),
-            const SizedBox(height: 12),
-            _buildTextField(
-              controller: _customerWhatsappController,
-              label:
-                  '${_localizationHelper.translate('whatsapp')} (${_localizationHelper.translate('optional')})',
-              hint: _localizationHelper.translate('enter whatsapp number'),
-              keyboardType: TextInputType.phone,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildLineItemsSection() {
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (_transaction.items.isNotEmpty)
-              ..._transaction.items.asMap().entries.map((entry) {
-                int idx = entry.key;
-                LineItem item = entry.value;
-                return ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(item.productName,
-                      style: GoogleFonts.poppins(fontWeight: FontWeight.w500)),
-                  subtitle: Text(
-                      '${item.quantity.toStringAsFixed(0)} x ${_formatCurrency(item.pricePerUnit)}'),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(_formatCurrency(item.itemTotal),
-                          style: GoogleFonts.poppins(
-                              fontWeight: FontWeight.bold,
-                              color: Theme.of(context).primaryColor)),
-                      IconButton(
-                        icon: const Icon(Ionicons.trash_outline,
-                            color: Colors.redAccent, size: 20),
-                        onPressed: () => _deleteLineItem(idx),
-                      ),
-                    ],
-                  ),
-                );
-              }),
-            if (_transaction.items.isNotEmpty) const Divider(height: 20),
-            Text(_localizationHelper.translate('kudarida shay cusub iibka'),
-                style: GoogleFonts.poppins(
-                    fontSize: 16, fontWeight: FontWeight.w500)),
-            const SizedBox(height: 12),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Expanded(
-                  child: _buildTextField(
-                    controller: _productNameController,
-                    label: _localizationHelper.translate('product'),
-                    hint: _localizationHelper.translate('product name'),
+                // Header with Green Check
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(vertical: 24),
+                  decoration: BoxDecoration(
+                    color: Colors.green[50],
+                    borderRadius:
+                        const BorderRadius.vertical(top: Radius.circular(24)),
+                  ),
+                  child: Column(
+                    children: [
+                      const CircleAvatar(
+                        radius: 30,
+                        backgroundColor: Colors.green,
+                        child: Icon(Ionicons.checkmark,
+                            color: Colors.white, size: 36),
+                      ),
+                      const SizedBox(height: 12),
+                      Text("Sale Successful!",
+                          style: GoogleFonts.poppins(
+                              fontSize: 20,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.green[800])),
+                      const SizedBox(height: 4),
+                      Text("Invoice #$invoiceId",
+                          style: GoogleFonts.poppins(color: Colors.grey[600])),
+                      const SizedBox(height: 12),
+                      Text(
+                        "${_transaction.currency} ${_displayTotalAmount.toStringAsFixed(2)}",
+                        style: GoogleFonts.poppins(
+                          fontSize: 28,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.black,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 8),
+
+                // Sale Details Preview
                 Padding(
-                  padding: const EdgeInsets.only(top: 4.0),
-                  child: ElevatedButton(
-                    onPressed: _showProductPicker,
-                    style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.all(14),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8)),
-                    ),
-                    child: const Icon(Ionicons.list_outline),
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    children: [
+                      // Customer Row
+                      Row(
+                        children: [
+                          const Icon(Ionicons.person_outline,
+                              size: 18, color: Colors.grey),
+                          const SizedBox(width: 8),
+                          Text(_transaction.customerName,
+                              style: GoogleFonts.poppins(
+                                  fontWeight: FontWeight.w600)),
+                          const Spacer(),
+                          Text(_transaction.customerPhone,
+                              style: GoogleFonts.poppins(color: Colors.grey)),
+                        ],
+                      ),
+                      const Divider(height: 24),
+
+                      // Items Summary
+                      ..._cartItems.take(2).map((item) => Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Expanded(
+                                    child: Text(
+                                        "${item.qty}x ${item.productName}",
+                                        style:
+                                            GoogleFonts.poppins(fontSize: 13),
+                                        overflow: TextOverflow.ellipsis)),
+                                Text(
+                                    "${_transaction.currency} ${item.total.toStringAsFixed(2)}",
+                                    style: GoogleFonts.poppins(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w500)),
+                              ],
+                            ),
+                          )),
+                      if (_cartItems.length > 2)
+                        Text("+ ${_cartItems.length - 2} more items...",
+                            style: GoogleFonts.poppins(
+                                fontSize: 12, color: Colors.grey)),
+
+                      const SizedBox(height: 24),
+
+                      // 4 ACTION BUTTONS GRID
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        children: [
+                          _buildModernActionButton(
+                            icon: Ionicons.eye_outline,
+                            label: "Preview",
+                            color: Colors.blue,
+                            onTap: () => _generateAndPrintPdf(saleId),
+                          ),
+                          _buildModernActionButton(
+                            icon: Ionicons.download_outline,
+                            label: "Download",
+                            color: Colors.orange,
+                            onTap: () => _downloadReceiptPdf(saleId, invoiceId),
+                          ),
+                          _buildModernActionButton(
+                            icon: Ionicons.logo_whatsapp,
+                            label: "Send",
+                            color: Colors.green,
+                            onTap: () =>
+                                _sendToWhatsApp(_transaction.customerPhone),
+                          ),
+                          _buildModernActionButton(
+                            icon: Ionicons.print_outline,
+                            label: "Print",
+                            color: Colors.black,
+                            onTap: () => _generateAndPrintPdf(saleId),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+
+                // Navigation Buttons
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                      color: Colors.grey[50],
+                      borderRadius: const BorderRadius.vertical(
+                          bottom: Radius.circular(24))),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: TextButton(
+                          onPressed: () {
+                            Navigator.pop(context);
+                            Navigator.pop(context); // Go back to Home
+                          },
+                          child: Text("Exit Home",
+                              style: GoogleFonts.poppins(
+                                  color: Colors.grey[600],
+                                  fontWeight: FontWeight.w600)),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                              backgroundColor: _primaryColor,
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(12))),
+                          onPressed: () {
+                            Navigator.pop(context);
+                            _resetForm();
+                            setState(() => _isLoading = false);
+                          },
+                          child: Text("New Sale",
+                              style: GoogleFonts.poppins(
+                                  color: Colors.black,
+                                  fontWeight: FontWeight.bold)),
+                        ),
+                      ),
+                    ],
                   ),
                 )
               ],
             ),
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  flex: 2,
-                  child: _buildTextField(
-                      controller: _quantityController,
-                      label: _localizationHelper.translate('quantity'),
-                      hint: '1',
-                      keyboardType: TextInputType.number,
-                      onChanged: (value) => setState(() {}),
-                      inputFormatters: [
-                        FilteringTextInputFormatter.digitsOnly
-                      ]),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  flex: 3,
-                  child: _buildTextField(
-                      controller: _priceController,
-                      label: _localizationHelper.translate('price'),
-                      hint: '0.00',
-                      onChanged: (value) => setState(() {}),
-                      prefixIcon: Padding(
-                        padding: const EdgeInsets.only(left: 8.0, top: 12.0),
-                        child: Text(
-                            _transaction.currency == 'USD'
-                                ? '\$ '
-                                : '${_transaction.currency} ',
-                            style: Theme.of(context).textTheme.titleMedium),
-                      ),
-                      keyboardType:
-                          const TextInputType.numberWithOptions(decimal: true),
-                      inputFormatters: [
-                        FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d*'))
-                      ]),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton.icon(
-                onPressed: _addNewLineItem,
-                icon: const Icon(Ionicons.add),
-                label: Text(_localizationHelper.translate('add_this item'),
-                    style: GoogleFonts.poppins()),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor:
-                      Theme.of(context).primaryColor.withOpacity(0.1),
-                  foregroundColor: Theme.of(context).primaryColor,
-                  elevation: 0,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8)),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
-  Widget _buildPaymentSection() {
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _buildFormSubHeader(_localizationHelper.translate('Nooca lacagta')),
-            Row(
-              children: _storeSettings.currencies.map((currency) {
-                return Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4.0),
-                    child: _buildDynamicChoiceChip(
-                        currency, _transaction.currency == currency, (v) {
-                      if (v) {
-                        setState(() {
-                          _transaction.currency = currency;
-                        });
-                      }
-                    }),
-                  ),
-                );
-              }).toList(),
-            ),
-            const Divider(height: 24),
-            _buildFormSubHeader(
-                _localizationHelper.translate('inta la bixiyay')),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
-              children: ['dhamaan', 'badh', 'waxba'].map((type) {
-                return Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4.0),
-                    child: _buildDynamicChoiceChip(
-                        _localizationHelper.translate(type),
-                        _transaction.paymentType == type, (selected) {
-                      if (selected) {
-                        setState(() {
-                          _transaction.paymentType = type;
-                          if (type == 'dhamaan' || type == 'waxba') {
-                            _amountPaidController.clear();
-                            _transaction.amountPaid = null;
-                          }
-                          _updatePaymentDetailsOnItemChange();
-                        });
-                      }
-                    }),
-                  ),
-                );
-              }).toList(),
-            ),
-            if (_transaction.paymentType == 'badh') ...[
-              const SizedBox(height: 16),
-              _buildTextField(
-                controller: _amountPaidController,
-                label: _localizationHelper.translate('amount_paid'),
-                hint: '0.00',
-                keyboardType:
-                    const TextInputType.numberWithOptions(decimal: true),
-                onChanged: (value) => setState(() {}),
-                prefixIcon: Padding(
-                  padding: const EdgeInsets.only(left: 8.0, top: 12.0),
-                  child: Text(
-                      _transaction.currency == 'USD'
-                          ? '\$ '
-                          : '${_transaction.currency} ',
-                      style: Theme.of(context).textTheme.titleMedium),
-                ),
-                validator: (v) {
-                  if (v == null || v.isEmpty) {
-                    return _localizationHelper
-                        .translate('amount_paid_is_required');
-                  }
-                  final amount = double.tryParse(v) ?? 0;
-                  if (amount <= 0)
-                    return _localizationHelper
-                        .translate('must_be_greater_than_zero');
-                  if (amount >= _displayTotalAmount) {
-                    return _localizationHelper
-                        .translate('cannot_be_more_than_total');
-                  }
-                  return null;
-                },
-              )
-            ],
-            const Divider(height: 24),
-            if (_transaction.paymentType != 'waxba') ...[
-              _buildFormSubHeader(
-                  _localizationHelper.translate('habka Lacagta lagu bixiyay')),
-              Wrap(
-                spacing: 8.0,
-                runSpacing: 4.0,
-                children: ['ZAAD', 'EDAHAB', 'CASH', 'GACANTA', 'SI KALE']
-                    .map((method) {
-                  final key = method.toLowerCase();
-                  final isSelected = _transaction.paymentDetails
-                      .any((e) => e.containsKey(key));
-                  return _buildDynamicChoiceChip(
-                      _localizationHelper.translate(method.toLowerCase()),
-                      isSelected, (selected) {
-                    setState(() {
-                      if (selected) {
-                        _transaction.paymentDetails.add({key: 0.0});
-                        _paymentAmountControllers[key] =
-                            TextEditingController();
-                      } else {
-                        _transaction.paymentDetails
-                            .removeWhere((e) => e.containsKey(key));
-                        _paymentAmountControllers[key]?.dispose();
-                        _paymentAmountControllers.remove(key);
-                      }
-                      _updatePaymentDetailsOnItemChange();
-                    });
-                  });
-                }).toList(),
-              ),
-              if (_transaction.paymentDetails.length > 1 ||
-                  _transaction.paymentDetails
-                      .any((e) => e.containsKey('si kale')))
-                ..._paymentAmountControllers.entries.map((entry) {
-                  if (entry.key != 'si kale') {
-                    return Padding(
-                      padding: const EdgeInsets.only(top: 12.0),
-                      child: _buildTextField(
-                        controller: entry.value,
-                        label:
-                            '${_localizationHelper.translate('amount')} ${_localizationHelper.translate(entry.key)}',
-                        hint: '0.00',
-                        keyboardType: const TextInputType.numberWithOptions(
-                            decimal: true),
-                        onChanged: (val) {
-                          final detail = _transaction.paymentDetails
-                              .firstWhere((e) => e.containsKey(entry.key));
-                          detail[entry.key] = double.tryParse(val) ?? 0.0;
-                        },
-                        prefixIcon: Padding(
-                          padding: const EdgeInsets.only(left: 8.0, top: 12.0),
-                          child: Text(
-                              _transaction.currency == 'USD'
-                                  ? '\$ '
-                                  : '${_transaction.currency} ',
-                              style: Theme.of(context).textTheme.titleMedium),
-                        ),
-                      ),
-                    );
-                  }
-                  return const SizedBox.shrink();
-                }),
-              if (_transaction.paymentDetails
-                  .any((e) => e.containsKey('si kale')))
-                Padding(
-                  padding: const EdgeInsets.only(top: 12.0),
-                  child: _buildTextField(
-                      controller: _paymentMethodNotesController,
-                      label:
-                          _localizationHelper.translate('other_method_details'),
-                      hint: _localizationHelper
-                          .translate('other_method_details_hint'),
-                      validator: (v) => (v == null || v.isEmpty)
-                          ? _localizationHelper
-                              .translate('details_are_required')
-                          : null),
-                ),
-              const Divider(height: 24),
-            ],
-            _buildTotalRow(
-                '${_localizationHelper.translate('totalka alaabta')}:',
-                _formatCurrency(_displayTotalAmount)),
-            _buildTotalRow(
-                '${_localizationHelper.translate('inta la bixiyay')}:',
-                _formatCurrency(_displayAmountToPay)),
-            const SizedBox(height: 4),
-            _buildTotalRow(
-              '${_localizationHelper.translate('deynta ku hadhay')}:',
-              _formatCurrency(_displayDebtAmount),
-              isEmphasized: true,
-              color: _displayDebtAmount > 0 ? Colors.red : Colors.green,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildNotesSection() {
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          children: [
-            _buildTextField(
-                controller: _descriptionController,
-                label: _localizationHelper.translate('Faahfaahin dheeri ah'),
-                hint: _localizationHelper.translate('faahfaahin dheeri ah'),
-                maxLines: 2),
-            const SizedBox(height: 12),
-            _buildTextField(
-                controller: _notesController,
-                label: _localizationHelper.translate('notes'),
-                hint: _localizationHelper.translate('notes_hint'),
-                maxLines: 2),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildFormSubHeader(String title) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8.0),
-      child: Text(
-        title,
-        style: GoogleFonts.poppins(
-            fontSize: 16, fontWeight: FontWeight.w500, color: Colors.black87),
-      ),
-    );
-  }
-
-  Widget _buildDynamicChoiceChip(
-      String label, bool isSelected, Function(bool) onSelected) {
-    return ChoiceChip(
-      label: Text(label),
-      selected: isSelected,
-      onSelected: onSelected,
-      labelStyle: GoogleFonts.poppins(
-        color: isSelected ? Colors.black87 : Colors.black87,
-        fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
-      ),
-      selectedColor: Colors.yellow[700],
-      backgroundColor: Colors.grey[200],
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: BorderSide(
-          color: isSelected ? Colors.yellow.shade800 : Colors.grey.shade300,
-        ),
-      ),
-    );
-  }
-
-  Widget _buildTotalRow(String label, String value,
-      {bool isEmphasized = false, Color? color}) {
-    final textStyle = GoogleFonts.poppins(
-      fontSize: isEmphasized ? 18 : 16,
-      fontWeight: isEmphasized ? FontWeight.bold : FontWeight.normal,
-      color: color,
-    );
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4.0),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+  Widget _buildModernActionButton({
+    required IconData icon,
+    required String label,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      child: Column(
         children: [
-          Text(label, style: GoogleFonts.poppins(fontSize: 15)),
-          Text(value, style: textStyle),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: color.withOpacity(0.1),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(icon, color: color, size: 24),
+          ),
+          const SizedBox(height: 6),
+          Text(label,
+              style: GoogleFonts.poppins(fontSize: 12, color: Colors.black87)),
         ],
       ),
     );
   }
 
-  Widget _buildTextField({
-    TextEditingController? controller,
-    required String label,
-    required String hint,
-    TextInputType keyboardType = TextInputType.text,
-    List<TextInputFormatter>? inputFormatters,
-    Widget? prefixIcon,
-    int maxLines = 1,
-    String? Function(String?)? validator,
-    Function(String)? onChanged,
-  }) {
-    return TextFormField(
-      controller: controller,
-      decoration: InputDecoration(
-        labelText: label,
-        hintText: hint,
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-        prefixIcon: prefixIcon,
-      ),
-      keyboardType: keyboardType,
-      inputFormatters: inputFormatters,
-      maxLines: maxLines,
-      style: GoogleFonts.poppins(),
-      validator: validator,
-      onChanged: onChanged,
+  // --- PDF Helper ---
+  Future<Uint8List> _generatePdfBytes(String saleId) async {
+    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+    final storeDetails = await _apiService.getStoreDetails();
+    Map<String, dynamic> storeData = Map<String, dynamic>.from(storeDetails);
+    if (_storeSettings.logoUrl != null)
+      storeData['logoUrl'] = _storeSettings.logoUrl;
+    storeData['storeName'] =
+        storeData['storeName'] ?? authProvider.user?.name ?? 'My Store';
+
+    final Map<String, dynamic> saleDataMap = {
+      'invoiceId': 'INV',
+      'createdAt': _transaction.createdAt.toDate().toIso8601String(),
+      'customerName': _transaction.customerName,
+      'customerPhone': _transaction.customerPhone,
+      'invoiceCurrency': _transaction.currency,
+      'totalAmount': _displayTotalAmount,
+      'totalPaid': _totalPaid,
+      'debtAmount': _debtRemaining > 0 ? _debtRemaining : 0.0,
+      'items': _cartItems
+          .map((item) => {
+                'productName': item.productName,
+                'quantity': item.qty,
+                'pricePerUnit': item.price,
+                'subtotal': item.total,
+                'selectedVariants': item.selectedVariants
+              })
+          .toList(),
+    };
+
+    return await PdfTemplates.generateInvoice(
+      saleData: saleDataMap,
+      store: storeData,
+      planId: authProvider.subscriptionPlanId ?? 'trial',
+      templatePreference: _storeSettings.invoiceTemplate,
     );
   }
 
-  void _showProductPicker() async {
-    List<String> products = await _fetchProductNames('');
-    if (!mounted) return;
-    String? selectedProduct = await showModalBottomSheet<String>(
+  // Action 1 & 4
+  Future<void> _generateAndPrintPdf(String saleId) async {
+    try {
+      final pdfBytes = await _generatePdfBytes(saleId);
+      await Printing.layoutPdf(
+        onLayout: (PdfPageFormat format) async => pdfBytes,
+        name: 'Receipt_$saleId',
+      );
+    } catch (e) {
+      _showSnack("Error generating PDF: $e", Colors.red);
+    }
+  }
+
+  // 🔥 FIX 1: DOWNLOAD TO DOWNLOADS FOLDER (Like Web)
+  Future<void> _downloadReceiptPdf(String saleId, String invoiceId) async {
+    try {
+      final pdfBytes = await _generatePdfBytes(saleId);
+      final fileName = "Receipt_$invoiceId.pdf";
+
+      String path;
+      if (Platform.isAndroid) {
+        // Force Download folder to make it visible to user
+        path = "/storage/emulated/0/Download/$fileName";
+      } else {
+        final dir = await getApplicationDocumentsDirectory();
+        path = "${dir.path}/$fileName";
+      }
+
+      final file = File(path);
+      await file.writeAsBytes(pdfBytes);
+
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Row(
+          children: [
+            const Icon(Ionicons.checkmark_circle, color: Colors.white),
+            const SizedBox(width: 8),
+            Expanded(child: Text("Downloaded to: $path")),
+          ],
+        ),
+        backgroundColor: Colors.green,
+        duration: const Duration(seconds: 4),
+      ));
+    } catch (e) {
+      // Fallback if permission denied
+      _showSnack("Saved internally. Share to save externally.", Colors.orange);
+      await Printing.sharePdf(
+          bytes: await _generatePdfBytes(saleId), filename: "Receipt.pdf");
+    }
+  }
+
+  // Action 3: Send (WhatsApp)
+  Future<void> _sendToWhatsApp(String phone) async {
+    if (phone.isEmpty) {
+      _showSnack("No phone number available", Colors.red);
+      return;
+    }
+    String cleanPhone = phone.replaceAll(RegExp(r'\D'), '');
+    if (cleanPhone.length == 7) {
+      cleanPhone = "25263$cleanPhone";
+    } else if (cleanPhone.length == 9 && cleanPhone.startsWith('63')) {
+      cleanPhone = "252$cleanPhone";
+    }
+    final message =
+        "Hello ${_transaction.customerName}, here is your receipt for ${_transaction.currency} ${_displayTotalAmount.toStringAsFixed(2)}.";
+    final url = Uri.parse(
+        "https://wa.me/$cleanPhone?text=${Uri.encodeComponent(message)}");
+    try {
+      if (!await launchUrl(url, mode: LaunchMode.externalApplication)) {
+        _showSnack("Could not launch WhatsApp", Colors.red);
+      }
+    } catch (e) {
+      _showSnack("Error opening WhatsApp: $e", Colors.red);
+    }
+  }
+
+  // ===========================================================================
+  // 🧩 PRODUCT & VARIANT
+  // ===========================================================================
+
+  void _checkAndAddProduct(Product product) {
+    if (product.options.isNotEmpty) {
+      _showVariantSelectorSheet(product);
+      return;
+    }
+    double price =
+        (product.salePrices[_transaction.currency] as num?)?.toDouble() ?? 0.0;
+    if (price <= 0) {
+      _showManualPriceDialog(product.name).then((enteredPrice) {
+        if (enteredPrice != null && enteredPrice > 0) {
+          _addItemToCart(product, {}, manualPriceOverride: enteredPrice);
+        }
+      });
+    } else {
+      _addItemToCart(product, {});
+    }
+  }
+
+  Future<void> _showVariantSelectorSheet(Product product) async {
+    Map<String, String> selected = {};
+    for (var opt in product.options) {
+      if (opt.values.isNotEmpty) selected[opt.name] = opt.values.first;
+    }
+    await showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.white,
+        shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+        builder: (ctx) {
+          return StatefulBuilder(builder: (context, setModalState) {
+            return Container(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text("Select Options",
+                      style: GoogleFonts.poppins(
+                          fontSize: 18, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 5),
+                  Text(product.name,
+                      style: GoogleFonts.poppins(color: Colors.grey)),
+                  const SizedBox(height: 20),
+                  ...product.options.map((opt) {
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(opt.name,
+                              style: GoogleFonts.poppins(
+                                  fontWeight: FontWeight.w600)),
+                          const SizedBox(height: 8),
+                          DropdownButtonFormField<String>(
+                            value: selected[opt.name],
+                            decoration: InputDecoration(
+                              filled: true,
+                              fillColor: Colors.grey[100],
+                              border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                  borderSide: BorderSide.none),
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16, vertical: 12),
+                            ),
+                            items: opt.values
+                                .map((v) =>
+                                    DropdownMenuItem(value: v, child: Text(v)))
+                                .toList(),
+                            onChanged: (val) {
+                              setModalState(() => selected[opt.name] = val!);
+                            },
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                  const SizedBox(height: 20),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 50,
+                    child: ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: _primaryColor,
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12))),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        double price =
+                            (product.salePrices[_transaction.currency] as num?)
+                                    ?.toDouble() ??
+                                0.0;
+                        if (price <= 0) {
+                          _showManualPriceDialog(product.name).then((p) {
+                            if (p != null)
+                              _addItemToCart(product, selected,
+                                  manualPriceOverride: p);
+                          });
+                        } else {
+                          _addItemToCart(product, selected);
+                        }
+                      },
+                      child: Text("Add to Cart",
+                          style: GoogleFonts.poppins(
+                              color: Colors.black,
+                              fontWeight: FontWeight.bold)),
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                ],
+              ),
+            );
+          });
+        });
+  }
+
+  // ===========================================================================
+  // 🧩 CUSTOMER & SEARCH
+  // ===========================================================================
+
+  // ---------------------------------------------------------------------------
+  // 🧩 CUSTOMER CARD (WITH SEARCH BUTTON)
+  // ---------------------------------------------------------------------------
+  Widget _buildCustomerCard() {
+    bool hasCustomer = _selectedCustomer != null;
+    return Card(
+      elevation: 2,
+      shadowColor: Colors.black12,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          children: [
+            // Avatar
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                  color: _accentColor.withOpacity(0.2), shape: BoxShape.circle),
+              child: Icon(hasCustomer ? Ionicons.person : Ionicons.person_add,
+                  color: Colors.black),
+            ),
+            const SizedBox(width: 12),
+
+            // Name Area (Clickable)
+            Expanded(
+              child: InkWell(
+                onTap: _showCustomerSearch,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                        hasCustomer
+                            ? _selectedCustomer!.name
+                            : "Select Customer",
+                        style: GoogleFonts.poppins(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 16,
+                            color: hasCustomer ? Colors.black : Colors.red)),
+                    if (hasCustomer)
+                      Text("${_selectedCustomer!.phone}",
+                          style: GoogleFonts.poppins(
+                              color: Colors.grey, fontSize: 13)),
+                  ],
+                ),
+              ),
+            ),
+
+            // 🔥 ACTIONS: SEARCH & ADD
+            if (!hasCustomer) ...[
+              IconButton(
+                  icon: const Icon(Ionicons.search_circle,
+                      color: Colors.blue, size: 34),
+                  onPressed: _showCustomerSearch,
+                  tooltip: "Search"),
+              IconButton(
+                  icon: const Icon(Ionicons.add_circle,
+                      color: Colors.green, size: 34),
+                  onPressed: () => _showFullCustomerCreateDialog(),
+                  tooltip: "Create New"),
+            ] else
+              IconButton(
+                  icon: const Icon(Ionicons.create_outline,
+                      color: Colors.grey, size: 28),
+                  onPressed: () => _showFullCustomerCreateDialog()),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // ➕ CREATE CUSTOMER (SAVES LOWERCASE SEARCH NAME)
+  // ---------------------------------------------------------------------------
+  void _showCustomerSearch() {
+    showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      builder: (BuildContext context) {
-        return DraggableScrollableSheet(
-          initialChildSize: 0.6,
-          maxChildSize: 0.9,
-          expand: false,
-          builder: (_, controller) {
-            return StatefulBuilder(
-              builder: (BuildContext context, StateSetter setState) {
-                return Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).cardColor,
-                    borderRadius:
-                        const BorderRadius.vertical(top: Radius.circular(16)),
-                  ),
-                  child: Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 16.0, vertical: 8.0),
-                        child: TextField(
-                          onChanged: (query) async {
-                            final newProducts = await _fetchProductNames(query);
-                            setState(() => products = newProducts);
-                          },
-                          decoration: InputDecoration(
-                              hintText: _localizationHelper
-                                  .translate('search_product'),
-                              prefixIcon: const Icon(Ionicons.search),
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _CustomerSearchSheet(
+        apiService: _apiService,
+        onSelect: (c) {
+          setState(() => _selectedCustomer = c);
+          Navigator.pop(ctx);
+        },
+        // 🔥 ADDED THIS MISSING PART
+        onCreate: (name) {
+          Navigator.pop(ctx); // Close search sheet
+          _showFullCustomerCreateDialog(
+              initialName: name); // Open create dialog
+        },
+        primaryColor: _primaryColor,
+      ),
+    );
+  }
+
+  void _showProductSearch() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _ProductSearchSheet(
+        apiService: _apiService,
+        onSelect: (p) {
+          Navigator.pop(ctx);
+          _checkAndAddProduct(p);
+        },
+        onCreate: (code) {
+          Navigator.pop(ctx);
+          _navigateAndCreateProduct(initialName: code);
+        },
+      ),
+    );
+  }
+
+  // 🔥 Helper for Debt Popup (Replaces Bad Alert)
+  Future<void> _showDebtCustomerInputSheet() async {
+    final nameCtrl = TextEditingController(
+        text: _selectedCustomer?.name == 'Walk-in Customer'
+            ? ''
+            : _selectedCustomer?.name);
+    final phoneCtrl = TextEditingController(text: _selectedCustomer?.phone);
+
+    await showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+        builder: (ctx) => Padding(
+              padding: EdgeInsets.only(
+                  bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+                  left: 20,
+                  right: 20,
+                  top: 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(children: [
+                    Icon(Ionicons.warning, color: Colors.orange),
+                    SizedBox(width: 10),
+                    Text("Debt Requires Customer",
+                        style: GoogleFonts.poppins(
+                            fontWeight: FontWeight.bold, fontSize: 18))
+                  ]),
+                  const SizedBox(height: 10),
+                  Text(
+                      "You cannot sell on debt to 'Walk-in'. Please enter details below to continue.",
+                      style: GoogleFonts.poppins(color: Colors.grey)),
+                  const SizedBox(height: 20),
+                  TextField(
+                      controller: nameCtrl,
+                      decoration: InputDecoration(
+                          labelText: "Customer Name",
+                          border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12)))),
+                  const SizedBox(height: 12),
+                  TextField(
+                      controller: phoneCtrl,
+                      keyboardType: TextInputType.phone,
+                      decoration: InputDecoration(
+                          labelText: "Phone Number",
+                          border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12)))),
+                  const SizedBox(height: 20),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 50,
+                    child: ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                            backgroundColor: _primaryColor),
+                        onPressed: () {
+                          if (nameCtrl.text.isNotEmpty &&
+                              phoneCtrl.text.isNotEmpty) {
+                            setState(() {
+                              _selectedCustomer = CustomerWrapper(
+                                  id: "new_${DateTime.now().millisecondsSinceEpoch}",
+                                  name: nameCtrl.text,
+                                  phone: phoneCtrl.text,
+                                  address: _selectedCustomer?.address);
+                            });
+                            Navigator.pop(ctx);
+                          }
+                        },
+                        child: Text("Save & Continue",
+                            style: GoogleFonts.poppins(
+                                color: Colors.black,
+                                fontWeight: FontWeight.bold))),
+                  )
+                ],
+              ),
+            ));
+  }
+
+  // Standard Create/Edit Dialog
+// ---------------------------------------------------------------------------
+  // ➕ CREATE CUSTOMER (SAVES LOWERCASE SEARCH NAME)
+  // ---------------------------------------------------------------------------
+  Future<void> _showFullCustomerCreateDialog({String? initialName}) async {
+    final nameCtrl =
+        TextEditingController(text: initialName ?? _selectedCustomer?.name);
+    final phoneCtrl = TextEditingController(text: _selectedCustomer?.phone);
+    final addressCtrl = TextEditingController(text: _selectedCustomer?.address);
+    bool isSaving = false;
+
+    await showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        builder: (ctx) => StatefulBuilder(
+            builder: (context, setModalState) => Padding(
+                padding: EdgeInsets.only(
+                    bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+                    left: 16,
+                    right: 16,
+                    top: 16),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Text("Edit / Create Customer",
+                      style: GoogleFonts.poppins(
+                          fontSize: 18, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 16),
+                  TextField(
+                      controller: nameCtrl,
+                      decoration: const InputDecoration(
+                          labelText: "Name", border: OutlineInputBorder())),
+                  const SizedBox(height: 12),
+                  TextField(
+                      controller: phoneCtrl,
+                      keyboardType: TextInputType.phone,
+                      decoration: const InputDecoration(
+                          labelText: "Phone", border: OutlineInputBorder())),
+                  const SizedBox(height: 12),
+                  TextField(
+                      controller: addressCtrl,
+                      decoration: const InputDecoration(
+                          labelText: "Address", border: OutlineInputBorder())),
+                  const SizedBox(height: 20),
+                  ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: _primaryColor,
+                          minimumSize: const Size(double.infinity, 50)),
+                      onPressed: isSaving
+                          ? null
+                          : () async {
+                              if (nameCtrl.text.isEmpty) return;
+                              setModalState(() => isSaving = true);
+                              try {
+                                final tempId =
+                                    "new_${DateTime.now().millisecondsSinceEpoch}";
+
+                                // 🔥 Update Local State
+                                setState(() {
+                                  _selectedCustomer = CustomerWrapper(
+                                      id: tempId,
+                                      name: nameCtrl.text,
+                                      phone: phoneCtrl.text,
+                                      address: addressCtrl.text,
+                                      notes: "New via Mobile");
+                                });
+
+                                // 🔥 WE DON'T CALL API HERE because `_processSale`
+                                // handles the API call for 'new_' IDs.
+                                // But if you edit an EXISTING customer, call API update here.
+
+                                Navigator.pop(ctx);
+                              } catch (e) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text("Error: $e")));
+                              } finally {
+                                setModalState(() => isSaving = false);
+                              }
+                            },
+                      child: isSaving
+                          ? const CircularProgressIndicator(color: Colors.white)
+                          : const Text("Save Customer",
+                              style: TextStyle(color: Colors.black)))
+                ]))));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_isInitialized)
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+
+    return WillPopScope(
+      onWillPop: _onWillPop,
+      child: Scaffold(
+        backgroundColor: _backgroundColor,
+        appBar: AppBar(
+          backgroundColor: _surfaceColor,
+          elevation: 0,
+          leading: const BackButton(color: Colors.black),
+          title: Text("New Sale",
+              style: GoogleFonts.poppins(
+                  color: Colors.black, fontWeight: FontWeight.bold)),
+          centerTitle: true,
+          actions: [
+            IconButton(
+                icon:
+                    const Icon(Ionicons.calendar_outline, color: Colors.black),
+                onPressed: _pickDate),
+            IconButton(
+                icon: const Icon(Ionicons.folder_open_outline,
+                    color: Colors.blue),
+                onPressed: _showDraftsModal),
+            IconButton(
+                icon: Icon(Ionicons.save_outline, color: _primaryColor),
+                onPressed: _saveDraft),
+          ],
+        ),
+        body: _isLoading
+            ? Center(child: CircularProgressIndicator(color: _primaryColor))
+            : Column(
+                children: [
+                  Expanded(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _buildCurrencyBar(),
+                          const SizedBox(height: 20),
+                          _buildCustomerCard(),
+                          const SizedBox(height: 20),
+                          _buildSearchHeader(),
+                          const SizedBox(height: 20),
+                          _buildCartSection(),
+                          const SizedBox(height: 25),
+                          _buildPaymentGrid(),
+                          const SizedBox(height: 20),
+                          TextField(
+                            controller: _notesController,
+                            maxLines: 2,
+                            decoration: InputDecoration(
+                              hintText: "Add sale notes...",
+                              filled: true,
+                              fillColor: _surfaceColor,
                               border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(10))),
-                        ),
+                                  borderRadius: BorderRadius.circular(12),
+                                  borderSide: BorderSide.none),
+                              contentPadding: const EdgeInsets.all(16),
+                            ),
+                          ),
+                          const SizedBox(height: 100),
+                        ],
                       ),
-                      Expanded(
-                        child: ListView.builder(
-                          controller: controller,
-                          itemCount: products.length,
-                          itemBuilder: (context, index) {
-                            return ListTile(
-                              title: Text(products[index],
-                                  style: GoogleFonts.poppins()),
-                              onTap: () =>
-                                  Navigator.pop(context, products[index]),
-                            );
-                          },
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
-                );
-              },
-            );
-          },
+                  _buildStickyBottomBar(),
+                ],
+              ),
+      ),
+    );
+  }
+
+  Widget _buildCartSection() {
+    if (_cartItems.isEmpty) {
+      return Container(
+        height: 150,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+            border: Border.all(color: Colors.grey.shade300),
+            borderRadius: BorderRadius.circular(16)),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Ionicons.cart_outline, size: 40, color: Colors.grey.shade400),
+            const SizedBox(height: 8),
+            Text("Cart is Empty",
+                style: GoogleFonts.poppins(color: Colors.grey)),
+          ],
+        ),
+      );
+    }
+    return ListView.separated(
+      physics: const NeverScrollableScrollPhysics(),
+      shrinkWrap: true,
+      itemCount: _cartItems.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 12),
+      itemBuilder: (context, index) {
+        final item = _cartItems[index];
+        return Card(
+          elevation: 3,
+          shadowColor: Colors.black12,
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                          Text(item.productName,
+                              style: GoogleFonts.poppins(
+                                  fontWeight: FontWeight.bold, fontSize: 16)),
+                          if (item.selectedVariants != null &&
+                              item.selectedVariants!.isNotEmpty)
+                            Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Wrap(
+                                    spacing: 8,
+                                    children: item.selectedVariants!.entries
+                                        .map((e) => Chip(
+                                            label: Text("${e.key}: ${e.value}",
+                                                style: const TextStyle(
+                                                    fontSize: 10,
+                                                    color: Colors.black)),
+                                            backgroundColor: Colors.amber[100],
+                                            padding: EdgeInsets.zero,
+                                            visualDensity:
+                                                VisualDensity.compact))
+                                        .toList()))
+                        ])),
+                    IconButton(
+                        icon: const Icon(Ionicons.trash_outline,
+                            color: Colors.red, size: 20),
+                        onPressed: () =>
+                            setState(() => _cartItems.removeAt(index)))
+                  ],
+                ),
+                const Divider(height: 24),
+                Row(
+                  children: [
+                    Expanded(
+                        child: _modernInput("Qty", item.qty,
+                            (v) => setState(() => item.qty = v))),
+                    const SizedBox(width: 8),
+                    Expanded(
+                        child: _modernInput("Price", item.price,
+                            (v) => setState(() => item.price = v))),
+                    const SizedBox(width: 8),
+                    Expanded(
+                        child: _modernInput("Disc %", item.discount,
+                            (v) => setState(() => item.discount = v))),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Align(
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                        "Subtotal: ${_transaction.currency} ${item.total.toStringAsFixed(2)}",
+                        style: GoogleFonts.poppins(
+                            color: Colors.green[700],
+                            fontWeight: FontWeight.bold,
+                            fontSize: 15)))
+              ],
+            ),
+          ),
         );
       },
     );
+  }
 
-    if (selectedProduct != null) {
-      _productNameController.text = selectedProduct;
-      await _fetchProductPrice(selectedProduct);
+  Widget _modernInput(String label, double value, Function(double) onChanged) {
+    return TextFormField(
+      initialValue: value == 0 ? '' : value.toString(),
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      textAlign: TextAlign.center,
+      style: GoogleFonts.poppins(fontWeight: FontWeight.w600, fontSize: 14),
+      decoration: InputDecoration(
+          labelText: label,
+          labelStyle: GoogleFonts.poppins(fontSize: 12),
+          isDense: true,
+          filled: true,
+          fillColor: _backgroundColor,
+          border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(8),
+              borderSide: BorderSide.none),
+          contentPadding:
+              const EdgeInsets.symmetric(vertical: 12, horizontal: 8)),
+      onChanged: (v) => onChanged(double.tryParse(v) ?? 0.0),
+    );
+  }
+
+  Widget _buildStickyBottomBar() {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+          color: _surfaceColor,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+          boxShadow: [
+            BoxShadow(
+                color: Colors.black.withOpacity(0.05),
+                blurRadius: 10,
+                offset: const Offset(0, -5))
+          ]),
+      child: SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+              Text("Total Payable",
+                  style: GoogleFonts.poppins(color: Colors.grey, fontSize: 14)),
+              Text(
+                  "${_transaction.currency} ${_displayTotalAmount.toStringAsFixed(2)}",
+                  style: GoogleFonts.poppins(
+                      fontSize: 22, fontWeight: FontWeight.bold))
+            ]),
+            const SizedBox(height: 8),
+            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+              Text(_isOverpaid ? "Overpaid Amount" : "Balance Due",
+                  style: GoogleFonts.poppins(
+                      color: _isOverpaid ? Colors.red : Colors.grey[600],
+                      fontSize: 14)),
+              Text(
+                  "${_transaction.currency} ${(_totalPaid - _displayTotalAmount).abs().toStringAsFixed(2)}",
+                  style: GoogleFonts.poppins(
+                      fontSize: 16,
+                      color: _isOverpaid
+                          ? Colors.red
+                          : (_debtRemaining > 0 ? Colors.orange : Colors.green),
+                      fontWeight: FontWeight.w600))
+            ]),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              height: 54,
+              child: ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                      backgroundColor: _primaryColor,
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14)),
+                      elevation: 4),
+                  onPressed: _isLoading || _isOverpaid
+                      ? null
+                      : () => _processSale(print: false),
+                  child: Text("COMPLETE SALE",
+                      style: GoogleFonts.poppins(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.black,
+                          letterSpacing: 1.0))),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickDate() async {
+    final picked = await showDatePicker(
+        context: context,
+        initialDate: _selectedDate,
+        firstDate: DateTime(2020),
+        lastDate: DateTime.now());
+    if (picked != null) setState(() => _selectedDate = picked);
+  }
+
+  Future<void> _saveDraft() async {
+    if (_cartItems.isEmpty && _selectedCustomer == null) {
+      _showSnack("Nothing to save!", Colors.red);
+      return;
     }
+    setState(() => _isLoading = true);
+    try {
+      final draftData = {
+        'id': _loadedDraftId,
+        'customer': _selectedCustomer != null
+            ? {
+                'id': _selectedCustomer!.id,
+                'name': _selectedCustomer!.name,
+                'phone': _selectedCustomer!.phone,
+                'address': _selectedCustomer!.address
+              }
+            : null,
+        'invoiceCurrency': _transaction.currency,
+        'totalAmount': _displayTotalAmount,
+        'items': _cartItems
+            .map((item) => {
+                  'productId': item.productId,
+                  'productName': item.productName,
+                  'quantity': item.qty,
+                  'pricePerUnit': item.price,
+                  'discount': item.discount,
+                  'manualPrice': item.isManualPrice,
+                  'warehouseName': item.warehouseName,
+                  'selectedVariants':
+                      item.selectedVariants ?? <String, String>{},
+                })
+            .toList(),
+        'paymentLines': _paymentControllers.entries
+            .map((e) => {
+                  'method': e.key,
+                  'amount': double.tryParse(e.value.text) ?? 0.0,
+                  'currency': _transaction.currency
+                })
+            .toList(),
+        'notes': _notesController.text,
+      };
+      await _apiService.saveDraft(draftData, draftId: _loadedDraftId);
+      _showSnack("Draft saved!", Colors.green);
+    } catch (e) {
+      _showSnack("Error: $e", Colors.red);
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  Future<bool> _onWillPop() async {
+    if (_cartItems.isEmpty) return true;
+
+    return await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+                    title: const Text("Exit without saving?"),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(ctx, true),
+                          child: const Text("Exit")),
+                      ElevatedButton(
+                          onPressed: () {
+                            Navigator.pop(ctx, false);
+                            _saveDraft();
+                            Navigator.pop(context);
+                          },
+                          child: const Text("Save & Exit"))
+                    ])) ??
+        false;
+  }
+
+  void _showSnack(String msg, Color bg) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(msg),
+        backgroundColor: bg,
+        behavior: SnackBarBehavior.floating));
+  }
+
+  void _resetForm() {
+    setState(() {
+      _cartItems.clear();
+      _selectedCustomer = CustomerWrapper(
+          id: 'walkin', name: 'Walk-in Customer', phone: '', address: null);
+      _paymentControllers.clear();
+      _notesController.clear();
+      _initializeTransaction();
+      _loadedDraftId = null;
+      _selectedDate = DateTime.now();
+    });
+  }
+
+  Future<void> _addItemToCart(Product product, Map<String, String> variants,
+      {double? manualPriceOverride}) async {
+    if (product.quantity <= 0) {
+      _showSnack("${product.name} is Out of Stock!", Colors.red);
+      return;
+    }
+
+    double price = manualPriceOverride ??
+        (product.salePrices[_transaction.currency] as num?)?.toDouble() ??
+        0.0;
+    bool isManual = manualPriceOverride != null;
+
+    setState(() {
+      _cartItems.add(CartItemWrapperLocal(
+          id: DateTime.now().millisecondsSinceEpoch.toString(),
+          productId: product.id,
+          productName: product.name,
+          qty: 1.0,
+          price: price,
+          discount: 0.0,
+          maxStock: product.quantity,
+          costPrice: (product.costPrices['USD'] as num?)?.toDouble() ?? 0.0,
+          warehouseName: product.warehouseName ?? 'Main',
+          isManualPrice: isManual,
+          selectedVariants: variants));
+    });
+  }
+
+  Future<double?> _showManualPriceDialog(String productName) async {
+    final priceCtrl = TextEditingController();
+    return await showDialog<double>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+                title: const Text("Enter Price"),
+                content: TextField(
+                    controller: priceCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(
+                        prefixText: "${_transaction.currency} ")),
+                actions: [
+                  ElevatedButton(
+                      onPressed: () =>
+                          Navigator.pop(ctx, double.tryParse(priceCtrl.text)),
+                      child: const Text("OK"))
+                ]));
+  }
+
+  void _showDraftsModal() {
+    showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (context) => _DraftsSheet(
+            apiService: _apiService,
+            onLoadDraft: (draft) {
+              setState(() {
+                _loadedDraftId = draft['id'];
+                _notesController.text = draft['notes'] ?? '';
+                _transaction.currency = draft['invoiceCurrency'] ?? 'USD';
+                if (draft['customer'] != null) {
+                  final c = draft['customer'];
+                  _selectedCustomer = CustomerWrapper(
+                      id: c['id'] ?? 'walkin',
+                      name: c['name'] ?? 'Walk-in',
+                      phone: c['phone'] ?? '',
+                      address: c['address']);
+                }
+                _cartItems.clear();
+                for (var item in (draft['items'] as List)) {
+                  _cartItems.add(CartItemWrapperLocal(
+                      id: DateTime.now().millisecondsSinceEpoch.toString(),
+                      productId: item['productId'],
+                      productName: item['productName'],
+                      qty: double.tryParse(item['quantity'].toString()) ?? 1.0,
+                      price: double.tryParse(item['pricePerUnit'].toString()) ??
+                          0.0,
+                      discount:
+                          double.tryParse(item['discount'].toString()) ?? 0.0,
+                      costPrice: 0.0,
+                      maxStock: 999,
+                      isManualPrice: item['manualPrice'] ?? false,
+                      warehouseName: item['warehouseName'] ?? 'Main',
+                      selectedVariants: item['selectedVariants'] != null
+                          ? Map<String, String>.from(item['selectedVariants'])
+                          : null));
+                }
+              });
+              Navigator.pop(context);
+            }));
+  }
+
+  void _openScanner() {
+    bool isScanProcessing = false;
+    Navigator.of(context).push(MaterialPageRoute(
+        builder: (context) => Scaffold(
+            appBar: AppBar(
+                title: const Text("Scan Barcode"),
+                backgroundColor: Colors.black,
+                foregroundColor: Colors.white),
+            body: MobileScanner(onDetect: (capture) {
+              if (isScanProcessing) return;
+              final List<Barcode> barcodes = capture.barcodes;
+              if (barcodes.isNotEmpty && barcodes.first.rawValue != null) {
+                isScanProcessing = true;
+                final code = barcodes.first.rawValue!;
+                Navigator.pop(context);
+                _handleScannedCode(code);
+              }
+            }))));
+  }
+
+  Future<void> _handleScannedCode(String code) async {
+    if (code.isEmpty) return;
+    setState(() => _isLoading = true);
+
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection('products')
+          .doc(code)
+          .get();
+
+      if (doc.exists) {
+        final product = Product.fromFirestore(doc);
+        _checkAndAddProduct(product);
+      } else {
+        final results = await _apiService.searchProducts(code);
+        if (results.isNotEmpty) {
+          _checkAndAddProduct(results.first);
+        } else {
+          _showSnack("Product not found: $code", Colors.red);
+        }
+      }
+    } catch (e) {
+      _showSnack("Scan Error: $e", Colors.red);
+    } finally {
+      setState(() => _isLoading = false);
+    }
+  }
+
+  Widget _buildCurrencyBar() {
+    return SizedBox(
+        height: 40,
+        child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: _storeSettings.currencies.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 10),
+            itemBuilder: (context, index) {
+              final c = _storeSettings.currencies[index];
+              final isSelected = _transaction.currency == c;
+              return ChoiceChip(
+                  label: Text(c,
+                      style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+                  selected: isSelected,
+                  selectedColor: _accentColor,
+                  backgroundColor: _surfaceColor,
+                  onSelected: _isCurrencyLocked
+                      ? null
+                      : (val) {
+                          if (val)
+                            setState(() {
+                              _transaction.currency = c;
+                              _paymentControllers.clear();
+                            });
+                        });
+            }));
+  }
+
+  Widget _buildSearchHeader() {
+    return InkWell(
+      onTap: _showProductSearch,
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+            color: _surfaceColor,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: _primaryColor.withOpacity(0.5))),
+        child: Row(
+          children: [
+            Icon(Ionicons.search, color: _primaryColor),
+            const SizedBox(width: 12),
+            Text("Search products...",
+                style: GoogleFonts.poppins(color: Colors.grey)),
+            const Spacer(),
+            IconButton(
+                icon: const Icon(Ionicons.add_circle,
+                    color: Colors.green, size: 28),
+                onPressed: () => _navigateAndCreateProduct(),
+                tooltip: "Add Product"),
+            InkWell(
+                onTap: _openScanner,
+                child: const Icon(Ionicons.scan, color: Colors.black))
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPaymentGrid() {
+    final allowedKeys = _paymentMethodsByCurrency[_transaction.currency] ??
+        ['CASH', 'BANK', 'OTHER'];
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text("Payment Methods",
+          style:
+              GoogleFonts.poppins(fontWeight: FontWeight.bold, fontSize: 16)),
+      const SizedBox(height: 12),
+      Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: allowedKeys.map((key) {
+            final isSelected = _paymentControllers.containsKey(key);
+            final label = _paymentLabels[key] ?? key;
+            return InkWell(
+                onTap: () {
+                  setState(() {
+                    if (isSelected) {
+                      _paymentControllers.remove(key);
+                    } else {
+                      double remaining =
+                          _debtRemaining > 0 ? _debtRemaining : 0;
+                      _paymentControllers[key] = TextEditingController(
+                          text: remaining.toStringAsFixed(2));
+                    }
+                  });
+                },
+                child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 10),
+                    decoration: BoxDecoration(
+                        color: isSelected
+                            ? _accentColor.withOpacity(0.3)
+                            : _surfaceColor,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                            color: isSelected
+                                ? _primaryColor
+                                : Colors.grey.shade200)),
+                    child: Text(label,
+                        style: GoogleFonts.poppins(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13,
+                            color: isSelected
+                                ? Colors.black
+                                : Colors.grey[700]))));
+          }).toList()),
+      ..._paymentControllers.entries.map((e) => Padding(
+          padding: const EdgeInsets.only(top: 8.0),
+          child: Row(children: [
+            Expanded(
+                child: Text(_paymentLabels[e.key] ?? e.key,
+                    style: GoogleFonts.poppins(fontWeight: FontWeight.w600))),
+            SizedBox(
+                width: 120,
+                child: TextField(
+                    controller: e.value,
+                    keyboardType: TextInputType.number,
+                    textAlign: TextAlign.right,
+                    decoration: const InputDecoration(
+                        contentPadding:
+                            EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        filled: true,
+                        fillColor: Colors.white,
+                        border: OutlineInputBorder()),
+                    onChanged: (_) => setState(() {})))
+          ])))
+    ]);
   }
 }
 
-extension StringExtension on String {
-  String capitalize() {
-    if (isEmpty) return this;
-    return "${this[0].toUpperCase()}${substring(1).toLowerCase()}";
+// 🔥 3. FAST SEARCH SHEET
+class _ProductSearchSheet extends StatefulWidget {
+  final ApiService apiService;
+  final Function(Product) onSelect;
+  final Function(String) onCreate;
+  const _ProductSearchSheet(
+      {required this.apiService,
+      required this.onSelect,
+      required this.onCreate});
+  @override
+  State<_ProductSearchSheet> createState() => _ProductSearchSheetState();
+}
+
+class _ProductSearchSheetState extends State<_ProductSearchSheet> {
+  List<Product> _results = [];
+  bool _isSearching = false;
+  Timer? _debounce;
+  final _controller = TextEditingController();
+
+  void _search(String query) {
+    if (_debounce?.isActive ?? false) _debounce!.cancel();
+    _debounce = Timer(const Duration(milliseconds: 300), () async {
+      if (query.isEmpty) {
+        setState(() {
+          _results = [];
+          _isSearching = false;
+        });
+        return;
+      }
+      setState(() => _isSearching = true);
+
+      // 🔥 FIX: Convert query to lowercase
+      final lowerQuery = query.toLowerCase();
+
+      final res = await widget.apiService.searchProducts(lowerQuery);
+      if (mounted) {
+        setState(() {
+          _results = res;
+          _isSearching = false;
+        });
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+        height: MediaQuery.of(context).size.height * 0.8,
+        decoration: const BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+        child: Column(children: [
+          Padding(
+              padding: const EdgeInsets.all(16),
+              child: TextField(
+                  controller: _controller,
+                  autofocus: true,
+                  onChanged: _search,
+                  decoration: InputDecoration(
+                      hintText: "Search products...",
+                      prefixIcon: const Icon(Ionicons.search),
+                      border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12))))),
+          Expanded(
+              child: _isSearching
+                  ? _buildSkeletonList()
+                  : _results.isEmpty && _controller.text.isNotEmpty
+                      ? _buildEmptyState()
+                      : ListView.separated(
+                          separatorBuilder: (context, index) => const Divider(),
+                          itemCount: _results.length,
+                          itemBuilder: (ctx, i) {
+                            final p = _results[i];
+                            return ListTile(
+                                title: Text(p.name,
+                                    style: GoogleFonts.poppins(
+                                        fontWeight: FontWeight.w600)),
+                                subtitle: Text("Stock: ${p.quantity}",
+                                    style: GoogleFonts.poppins(
+                                        color: Colors.grey)),
+                                trailing: const Icon(
+                                    Ionicons.add_circle_outline,
+                                    color: Colors.blue),
+                                onTap: () => widget.onSelect(p));
+                          }))
+        ]));
+  }
+
+  Widget _buildEmptyState() {
+    return Column(
+      children: [
+        ListTile(
+            leading: const Icon(Ionicons.add_circle, color: Colors.green),
+            title: Text("Create '${_controller.text}'",
+                style: const TextStyle(
+                    color: Colors.green, fontWeight: FontWeight.bold)),
+            onTap: () => widget.onCreate(_controller.text)),
+        const Padding(
+          padding: EdgeInsets.all(20.0),
+          child:
+              Text("No products found.", style: TextStyle(color: Colors.grey)),
+        )
+      ],
+    );
+  }
+
+  Widget _buildSkeletonList() {
+    return ListView.builder(
+      itemCount: 5,
+      itemBuilder: (context, index) {
+        return _buildCommonSkeletonRow();
+      },
+    );
+  }
+}
+
+// 🔥 4. DRAFTS SHEET
+class _DraftsSheet extends StatelessWidget {
+  final ApiService apiService;
+  final Function(Map<String, dynamic>) onLoadDraft;
+  const _DraftsSheet({required this.apiService, required this.onLoadDraft});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: MediaQuery.of(context).size.height * 0.7,
+      decoration: const BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      child: FutureBuilder<List<dynamic>>(
+        future: apiService.getDrafts(),
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text("Loading Drafts...",
+                      style: GoogleFonts.poppins(
+                          fontSize: 18, fontWeight: FontWeight.bold)),
+                ),
+                Expanded(
+                  child: ListView.builder(
+                    itemCount: 4,
+                    itemBuilder: (ctx, i) => _buildCommonSkeletonRow(),
+                  ),
+                ),
+              ],
+            );
+          }
+          final drafts = snapshot.data ?? [];
+          if (drafts.isEmpty)
+            return const Center(child: Text("No Drafts Found"));
+          return Column(children: [
+            Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text("Saved Drafts",
+                    style: GoogleFonts.poppins(
+                        fontSize: 18, fontWeight: FontWeight.bold))),
+            Expanded(
+                child: ListView.separated(
+                    itemCount: drafts.length,
+                    separatorBuilder: (_, __) => const Divider(),
+                    itemBuilder: (ctx, i) {
+                      final d = drafts[i];
+                      return Dismissible(
+                        key: Key(d['id']),
+                        direction: DismissDirection.endToStart,
+                        background: Container(
+                            color: Colors.red,
+                            alignment: Alignment.centerRight,
+                            padding: const EdgeInsets.only(right: 20),
+                            child: const Icon(Ionicons.trash_outline,
+                                color: Colors.white)),
+                        onDismissed: (direction) async {
+                          await apiService.deleteDraft(d['id']);
+                          ScaffoldMessenger.of(ctx).showSnackBar(
+                              const SnackBar(content: Text("Draft Deleted")));
+                        },
+                        child: ListTile(
+                            leading: const Icon(Ionicons.document_text_outline,
+                                color: Colors.blue),
+                            title: Text(d['customer']?['name'] ?? 'Walk-in',
+                                style: GoogleFonts.poppins(
+                                    fontWeight: FontWeight.w600)),
+                            subtitle: Text(
+                                "${d['invoiceCurrency'] ?? 'USD'} ${d['totalAmount']}"),
+                            trailing: IconButton(
+                              icon: const Icon(Ionicons.trash_outline,
+                                  color: Colors.red),
+                              onPressed: () async {
+                                await apiService.deleteDraft(d['id']);
+                                Navigator.pop(context);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                        content: Text("Draft Deleted")));
+                              },
+                            ),
+                            onTap: () => onLoadDraft(d)),
+                      );
+                    }))
+          ]);
+        },
+      ),
+    );
+  }
+}
+
+// 🔥 UPDATED CUSTOMER SEARCH SHEET
+class _CustomerSearchSheet extends StatefulWidget {
+  final ApiService apiService;
+  final Function(CustomerWrapper) onSelect;
+  final Function(String) onCreate; // Add this callback
+  final Color? primaryColor; // Optional params kept
+
+  const _CustomerSearchSheet({
+    required this.apiService,
+    required this.onSelect,
+    required this.onCreate, // Add this
+    this.primaryColor,
+    Key? key,
+  }) : super(key: key);
+
+  @override
+  State<_CustomerSearchSheet> createState() => _CustomerSearchSheetState();
+}
+
+class _CustomerSearchSheetState extends State<_CustomerSearchSheet> {
+  final _controller = TextEditingController();
+  List<Customer> _results = [];
+  Timer? _debounce;
+  bool _isLoading = false;
+
+  void _search(String query) {
+    if (_debounce?.isActive ?? false) _debounce!.cancel();
+    _debounce = Timer(const Duration(milliseconds: 300), () async {
+      if (query.isEmpty) return setState(() => _results = []);
+
+      setState(() => _isLoading = true);
+
+      // 🔥 FIX: Convert to Lowercase for "Letter Search"
+      final lowerQuery = query.toLowerCase();
+
+      final res = await widget.apiService.searchCustomers(lowerQuery);
+
+      if (mounted) {
+        setState(() {
+          _results = res;
+          _isLoading = false;
+        });
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+        height: MediaQuery.of(context).size.height * 0.8,
+        decoration: const BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+        child: Column(children: [
+          Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                        controller: _controller,
+                        autofocus: true,
+                        onChanged: _search,
+                        decoration: InputDecoration(
+                            hintText: "Search customer name or phone...",
+                            prefixIcon: const Icon(Ionicons.search),
+                            border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12)))),
+                  ),
+                  const SizedBox(width: 8),
+                  // 🔥 NEW: ALWAYS VISIBLE ADD BUTTON
+                  IconButton(
+                    onPressed: () => widget.onCreate(_controller.text),
+                    icon: Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                            color: Colors.green,
+                            borderRadius: BorderRadius.circular(8)),
+                        child: const Icon(Ionicons.add, color: Colors.white)),
+                  )
+                ],
+              )),
+          Expanded(
+              child: _isLoading
+                  ? const Center(child: CircularProgressIndicator())
+                  : _results.isEmpty && _controller.text.isNotEmpty
+                      // 🔥 QUICK CREATE BUTTON (Also shows if no results)
+                      ? Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(Ionicons.person_add_outline,
+                                size: 40, color: Colors.grey),
+                            const SizedBox(height: 10),
+                            Text("No customer found for '${_controller.text}'"),
+                            const SizedBox(height: 15),
+                            ElevatedButton.icon(
+                              onPressed: () =>
+                                  widget.onCreate(_controller.text),
+                              icon: const Icon(Ionicons.add),
+                              label: const Text("Create New Customer"),
+                              style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.green,
+                                  foregroundColor: Colors.white),
+                            )
+                          ],
+                        )
+                      : ListView.builder(
+                          itemCount: _results.length,
+                          itemBuilder: (ctx, i) {
+                            final c = _results[i];
+                            return ListTile(
+                                title: Text(c.name),
+                                subtitle: Text(c.phone),
+                                leading: CircleAvatar(
+                                    child: Text(c.name.isNotEmpty
+                                        ? c.name[0].toUpperCase()
+                                        : "?")),
+                                onTap: () => widget.onSelect(CustomerWrapper(
+                                    id: c.id,
+                                    name: c.name,
+                                    phone: c.phone,
+                                    address: c.address)));
+                          }))
+        ]));
   }
 }

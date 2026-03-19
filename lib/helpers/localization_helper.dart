@@ -1,4 +1,6 @@
 // lib/helpers/localization_helper.dart
+import 'package:flutter/src/widgets/framework.dart';
+
 class LocalizationHelper {
   final String languageCode;
 
@@ -706,4 +708,6 @@ class LocalizationHelper {
 
     return value;
   }
+
+  static of(BuildContext context) {}
 }

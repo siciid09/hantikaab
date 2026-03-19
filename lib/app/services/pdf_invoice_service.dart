@@ -2,10 +2,16 @@
 import 'dart:typed_data';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:hantikaab/app/models/sale_transaction.dart';
-import 'package:hantikaab/app/screens/invoices.dart' show Sale, Invoice;
+import 'package:hantikaab/app/screens/invoices.dart'
+    show Invoice; // <-- FIX: Only import Invoice from here
 import 'package:hantikaab/app/screens/settings.dart';
+import 'package:hantikaab/app/screens/models/appmodel.dart'
+    show Sale, LineItem; // <-- FIX: Explicitly import Sale and LineItem
 import 'package:intl/intl.dart';
 import 'package:pdf/pdf.dart';
+import 'package:hantikaab/app/models/sale_transaction.dart'; // Keep this
+import 'package:hantikaab/app/screens/models/appmodel.dart'
+    show Sale, Invoice, LineItem; // <-- FIX
 import 'package:pdf/widgets.dart' as pw;
 import 'package:http/http.dart' as http;
 
