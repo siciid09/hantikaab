@@ -9,6 +9,10 @@ import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:hantikaab/app/screens/settings.dart';
 import 'package:hantikaab/app/screens/subscribtion.dart';
 import 'package:hantikaab/app/services/api_service.dart';
+import 'package:hantikaab/app/services/api_service.dart';
+import 'package:hantikaab/app/providers/brach.dart'; // 🔥 ADDED: For Branch Dropdown
+import 'package:hantikaab/app/services/api_service.dart';
+import 'package:hantikaab/app/providers/brach.dart'; // 🔥 For Location Tagging
 
 class ExpensePage extends StatefulWidget {
   const ExpensePage({super.key});
@@ -27,8 +31,7 @@ class _ExpensePageState extends State<ExpensePage> {
   bool _isSaving = false;
   bool _isInitialized = false;
 
-  // 🔥 FIX: Track loading state manually to prevent White Screen
-  bool _isLoadingSettings = true;
+  bool _isLoadingSettings = false; // 🔥 UI loads instantly
 
   // Controllers
   final _amountController = TextEditingController();
@@ -37,7 +40,8 @@ class _ExpensePageState extends State<ExpensePage> {
   final _categoryController = TextEditingController();
 
   // Data
-  StoreSettings _storeSettings = StoreSettings();
+  StoreSettings _storeSettings =
+      StoreSettings(currencies: ['USD']); // 🔥 Safe default
   Map<String, dynamic>? _savedExpenseData;
 
   String _selectedCurrency = 'USD';
@@ -97,7 +101,11 @@ class _ExpensePageState extends State<ExpensePage> {
       final userId = authProvider.userId ?? '';
 
       _apiService = Provider.of<ApiService>(context, listen: false);
-      _settingsService = SettingsService(storeId: storeId, userId: userId);
+      _settingsService = SettingsService(
+        storeId: storeId,
+        userId: userId,
+        apiService: _apiService,
+      );
 
       // 🔥 FIX: Load data once immediately
       _loadSettings();
@@ -191,6 +199,11 @@ class _ExpensePageState extends State<ExpensePage> {
     final String notes = _notesController.text;
     final DateTime date = DateTime.now();
 
+    // 🔥 LEDGER ISOLATION: Get the active branch ID from Top Dropdown
+    final String branchId =
+        Provider.of<BranchProvider>(context, listen: false).currentBranch?.id ??
+            'all';
+
     final expenseData = {
       'amount': amount,
       'currency': _selectedCurrency,
@@ -207,7 +220,8 @@ class _ExpensePageState extends State<ExpensePage> {
         category: category,
         description: description,
         date: date,
-        // paymentMethod: _selectedPaymentMethod, // Uncomment if API supports
+        branchId: branchId, // 🔥 Passed to API Service
+        paymentMethod: _selectedPaymentMethod,
       );
 
       setState(() {
@@ -279,15 +293,14 @@ class _ExpensePageState extends State<ExpensePage> {
             ? 'Diiwaangali Kharash'
             : 'Kharash Waa La Kaydiyay'),
       ),
-      // 🔥 FIX: No StreamBuilder. Check boolean instead.
-      body: _isLoadingSettings
-          ? const _FormSkeleton()
-          : SingleChildScrollView(
-              padding: const EdgeInsets.all(16.0),
-              child: _savedExpenseData == null
-                  ? _buildExpenseForm()
-                  : _buildSummaryView(),
-            ),
+      body: SingleChildScrollView(
+        // 🔥 FIXED: Matched the bottom padding with Income page so the button goes up!
+        padding: const EdgeInsets.only(
+            left: 16.0, right: 16.0, top: 16.0, bottom: 120.0),
+        child: _savedExpenseData == null
+            ? _buildExpenseForm()
+            : _buildSummaryView(),
+      ),
     );
   }
 

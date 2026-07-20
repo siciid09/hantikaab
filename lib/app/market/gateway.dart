@@ -6,7 +6,7 @@ import 'package:hantikaab/app/auth/wrapper.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // 🔗 STANDARD FLUTTER IMPORTS
-import 'mainct.dart'; // Your MainMarketplaceContainer for Shopping
+import 'nav.dart'; // Your MainMarketplaceContainer for Shopping
 
 class GatewayScreen extends StatefulWidget {
   const GatewayScreen({super.key});

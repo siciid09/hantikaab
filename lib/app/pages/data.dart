@@ -95,14 +95,22 @@ class DataBundle {
   });
 
   factory DataBundle.fromFirestore(DocumentSnapshot doc) {
-    Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
+    final data = doc.data() as Map<String, dynamic>? ?? {};
+
+    // 🔥 Safe number parser
+    double asDouble(dynamic val) {
+      if (val is double) return val;
+      if (val is int) return val.toDouble();
+      return 0.0;
+    }
+
     return DataBundle(
       id: doc.id,
       providerId: data['providerId'] ?? '',
       categoryId: data['categoryId'] ?? '',
-      name: data['name'] ?? '',
-      originalPrice: (data['pricing']?['originalPrice'] ?? 0).toDouble(),
-      discountPrice: (data['pricing']?['discountPrice'] ?? 0).toDouble(),
+      name: data['name'] ?? 'Bundle',
+      originalPrice: asDouble(data['pricing']?['originalPrice']),
+      discountPrice: asDouble(data['pricing']?['discountPrice']),
       currency: data['pricing']?['currency'] ?? r'$',
       dataMB: data['features']?['dataMB'] ?? '0',
       voiceMinutes: data['features']?['voiceMinutes'] ?? '0',
@@ -195,50 +203,68 @@ class DataResellerController extends ChangeNotifier {
     try {
       isLoading = true;
       error = null;
-      notifyListeners();
+      notifyListeners(); // 1. Shows Skeleton UI instantly!
 
-      // Parallel fetching for blazing fast load times
+      // 2. Fetch Core Data IN PARALLEL (Much faster!)
+      // Removed the aggressive .timeout() that was causing the fake error
       final results = await Future.wait([
-        _db.collection('providers').where('active', isEqualTo: true).get(),
-        _db
-            .collection('bundle_categories')
-            .where('active', isEqualTo: true)
-            .orderBy('order')
-            .get(),
-        _db
-            .collection('bundles')
-            .where('availability.active', isEqualTo: true)
-            .get(),
-        _db.collection('promotions').where('active', isEqualTo: true).get(),
-        _db
-            .collection('payment_methods')
-            .where('active', isEqualTo: true)
-            .get(),
+        _db.collection('providers').get(),
+        _db.collection('bundle_categories').get(),
+        _db.collection('bundles').get(),
       ]);
 
-      providers =
-          results[0].docs.map((d) => TelecomProvider.fromFirestore(d)).toList();
-      categories =
-          results[1].docs.map((d) => BundleCategory.fromFirestore(d)).toList();
-      allBundles =
-          results[2].docs.map((d) => DataBundle.fromFirestore(d)).toList();
-      promotions =
-          results[3].docs.map((d) => Promotion.fromFirestore(d)).toList();
-      paymentMethods =
-          results[4].docs.map((d) => PaymentMethod.fromFirestore(d)).toList();
+      final pSnap = results[0];
+      final cSnap = results[1];
+      final bSnap = results[2];
 
-      if (providers.isNotEmpty) {
-        selectedProvider = providers.first;
-      }
-      if (categories.isNotEmpty) {
-        selectedCategory = categories.first;
+      providers = pSnap.docs
+          .map((d) => TelecomProvider.fromFirestore(d))
+          .where((p) => p.active)
+          .toList();
+
+      categories = cSnap.docs
+          .map((d) => BundleCategory.fromFirestore(d))
+          .where((c) => c.active)
+          .toList();
+      categories.sort((a, b) => a.order.compareTo(b.order));
+
+      allBundles = bSnap.docs
+          .map((d) {
+            final data = d.data() as Map<String, dynamic>;
+            bool active = data['availability']?['active'] ?? true;
+            return active ? DataBundle.fromFirestore(d) : null;
+          })
+          .whereType<DataBundle>()
+          .toList();
+
+      // 3. Fetch Optional data in parallel
+      try {
+        final optionalResults = await Future.wait([
+          _db.collection('promotions').get(),
+          _db.collection('payment_methods').get(),
+        ]);
+        promotions = optionalResults[0]
+            .docs
+            .map((d) => Promotion.fromFirestore(d))
+            .toList();
+        paymentMethods = optionalResults[1]
+            .docs
+            .map((d) => PaymentMethod.fromFirestore(d))
+            .toList();
+      } catch (e) {
+        debugPrint("Promos/Payments failed: $e");
       }
 
+      if (providers.isNotEmpty) selectedProvider = providers.first;
+      if (categories.isNotEmpty) selectedCategory = categories.first;
+
+      // 4. Drop skeleton and show data!
       isLoading = false;
       notifyListeners();
     } catch (e) {
+      debugPrint("FETCH ERROR: $e");
       isLoading = false;
-      error = "Cilad ayaa dhacday: $e";
+      error = "Internet-kaaga ayaa aad u daciif ah. Fadlan isku day markale.";
       notifyListeners();
     }
   }
@@ -287,8 +313,15 @@ class _DataResellerScreenState extends State<DataResellerScreen> {
   @override
   void initState() {
     super.initState();
-    _controller.fetchAllData();
-    _controller.addListener(() => setState(() {}));
+    _controller.addListener(_handleStateChange);
+    // 🔥 Run fetch after the screen is drawn
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _controller.fetchAllData();
+    });
+  }
+
+  void _handleStateChange() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -805,24 +838,38 @@ class _DataResellerScreenState extends State<DataResellerScreen> {
   // --- Error State ---
   Widget _buildErrorState() {
     return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(Ionicons.alert_circle_outline,
-              size: 80, color: Colors.red.shade300),
-          const SizedBox(height: 20),
-          Text(_controller.error!,
-              style: GoogleFonts.poppins(color: Colors.grey.shade700)),
-          const SizedBox(height: 20),
-          ElevatedButton(
-            onPressed: () => _controller.fetchAllData(),
-            style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF0955BA),
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10))),
-            child: const Text("Retry", style: TextStyle(color: Colors.white)),
-          )
-        ],
+      child: Padding(
+        padding: const EdgeInsets.all(30.0),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Ionicons.cloud_offline_outline,
+                size: 70, color: Colors.blueGrey),
+            const SizedBox(height: 20),
+            Text(_controller.error!,
+                textAlign: TextAlign.center,
+                style: GoogleFonts.poppins(
+                    color: Colors.blueGrey.shade700,
+                    fontWeight: FontWeight.w500)),
+            const SizedBox(height: 30),
+            SizedBox(
+              width: 180,
+              height: 50,
+              child: ElevatedButton.icon(
+                onPressed: () => _controller.fetchAllData(),
+                icon:
+                    const Icon(Ionicons.refresh, color: Colors.white, size: 20),
+                label: const Text("Iska hubi",
+                    style: TextStyle(
+                        color: Colors.white, fontWeight: FontWeight.bold)),
+                style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF0955BA),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(15))),
+              ),
+            )
+          ],
+        ),
       ),
     );
   }

@@ -4,14 +4,17 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
-import 'package:hantikaab/app/auth/authprovider.dart';
-import 'package:hantikaab/app/screens/models/datamodel.dart'; // Imports the Customer class we just added
-import 'package:hantikaab/app/widgets/reusablewidgets.dart';
-import 'package:intl/intl.dart';
 import 'package:flutter/services.dart';
+import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
+
+// --- Hantikaab Imports ---
+import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/screens/models/datamodel.dart';
+import 'package:hantikaab/app/widgets/reusablewidgets.dart';
 import 'package:hantikaab/app/screens/settings.dart';
 import 'package:hantikaab/app/services/api_service.dart';
+import 'package:hantikaab/app/providers/brach.dart'; // 🔥 For Location Tagging
 
 class DebitPage extends StatefulWidget {
   const DebitPage({super.key});
@@ -22,7 +25,6 @@ class DebitPage extends StatefulWidget {
 
 class _DebitPageState extends State<DebitPage> {
   late ApiService _apiService;
-  late SettingsService _settingsService;
   final _formKey = GlobalKey<FormState>();
 
   // Controllers
@@ -39,10 +41,9 @@ class _DebitPageState extends State<DebitPage> {
   DateTime _selectedDate = DateTime.now();
   String _selectedCurrency = 'USD';
   bool _isSaving = false;
-  StoreSettings _storeSettings = StoreSettings();
 
-  // 🔥 FIX 1: Stream variable to prevent infinite reloading loops
-  late Stream<StoreSettings> _settingsStream;
+  // 🔥 Currencies load instantly from settings
+  List<String> _availableCurrencies = ['USD'];
 
   // Debt Warning State
   double _existingDebt = 0.0;
@@ -51,12 +52,25 @@ class _DebitPageState extends State<DebitPage> {
   @override
   void initState() {
     super.initState();
-    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
     _apiService = Provider.of<ApiService>(context, listen: false);
-    _settingsService = SettingsService(storeId: authProvider.storeId);
+    _loadSettings(); // 🔥 FETCH INSTANTLY LIKE OTHER PAGES
+  }
 
-    // 🔥 FIX 1: Initialize stream ONCE here
-    _settingsStream = _settingsService.settingsStream;
+  Future<void> _loadSettings() async {
+    try {
+      final settings = await _apiService.getSettings();
+      if (mounted) {
+        setState(() {
+          _availableCurrencies =
+              settings.currencies.isNotEmpty ? settings.currencies : ['USD'];
+          if (!_availableCurrencies.contains(_selectedCurrency)) {
+            _selectedCurrency = _availableCurrencies.first;
+          }
+        });
+      }
+    } catch (e) {
+      debugPrint("Error loading settings: $e");
+    }
   }
 
   @override
@@ -120,6 +134,15 @@ class _DebitPageState extends State<DebitPage> {
       return;
     }
 
+    // 🔥 LOCATION TAGGING: Get the active warehouse/branch ID
+    final branchProv = Provider.of<BranchProvider>(context, listen: false);
+    if (!branchProv.isTransactable) {
+      return _showSnackBar(
+          "Fadlan dooro laan gaar ah ka hor intaadan daynta gelin.",
+          isError: true);
+    }
+    final activeBranchId = branchProv.currentBranch!.id;
+
     setState(() => _isSaving = true);
 
     try {
@@ -133,6 +156,10 @@ class _DebitPageState extends State<DebitPage> {
         reason: _reasonController.text.trim(),
         currency: _selectedCurrency,
         customerId: _selectedCustomerId,
+        branchId: activeBranchId, // 🔥 PASSED TO PAYLOAD
+        notes: _notesController.text.trim().isEmpty
+            ? null
+            : _notesController.text.trim(),
       );
 
       _showSnackBar('Daynta si guul leh ayaa loo kaydiyay!');
@@ -183,303 +210,278 @@ class _DebitPageState extends State<DebitPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Ku Dar Dayn Cusub')),
-      body: StreamBuilder<StoreSettings>(
-        stream: _settingsStream,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting &&
-              !snapshot.hasData) {
-            return const _DebitSkeleton();
-          }
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.only(
+            left: 16.0, right: 16.0, top: 16.0, bottom: 120.0),
+        child: Form(
+          key: _formKey,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // --- SECTION 1: CUSTOMER ---
+              SectionCard(
+                title: "Faahfaahinta Macmiilka",
+                child: Column(
+                  children: [
+                    // 🔥 FIX 2: Smart Search using standard widgets
+                    LayoutBuilder(builder: (context, constraints) {
+                      return Autocomplete<Customer>(
+                        optionsBuilder:
+                            (TextEditingValue textEditingValue) async {
+                          if (textEditingValue.text.length < 2) {
+                            return const Iterable<Customer>.empty();
+                          }
+                          try {
+                            return await _apiService
+                                .searchCustomers(textEditingValue.text);
+                          } catch (e) {
+                            return const Iterable<Customer>.empty();
+                          }
+                        },
+                        displayStringForOption: (Customer option) =>
+                            option.name,
+                        onSelected: _onCustomerSelected,
 
-          if (snapshot.hasData) {
-            _storeSettings = snapshot.data!;
-            // Set currency only if not already set to valid one
-            if (!_storeSettings.currencies.contains(_selectedCurrency)) {
-              if (_storeSettings.currencies.isNotEmpty) {
-                // Use post frame callback to avoid build conflicts
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (mounted)
-                    setState(() =>
-                        _selectedCurrency = _storeSettings.currencies.first);
-                });
-              }
-            }
-          }
-
-          final availableCurrencies = _storeSettings.currencies.isNotEmpty
-              ? _storeSettings.currencies
-              : ['USD'];
-
-          return SingleChildScrollView(
-            padding: const EdgeInsets.all(16.0),
-            child: Form(
-              key: _formKey,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // --- SECTION 1: CUSTOMER ---
-                  SectionCard(
-                    title: "Faahfaahinta Macmiilka",
-                    child: Column(
-                      children: [
-                        // 🔥 FIX 2: Smart Search using standard widgets (No AppTextField errors)
-                        LayoutBuilder(builder: (context, constraints) {
-                          return Autocomplete<Customer>(
-                            optionsBuilder:
-                                (TextEditingValue textEditingValue) async {
-                              if (textEditingValue.text.length < 2) {
-                                return const Iterable<Customer>.empty();
-                              }
-                              try {
-                                return await _apiService
-                                    .searchCustomers(textEditingValue.text);
-                              } catch (e) {
-                                return const Iterable<Customer>.empty();
-                              }
-                            },
-                            displayStringForOption: (Customer option) =>
-                                option.name,
-                            onSelected: _onCustomerSelected,
-
-                            // 🔥 THE FIX: Using standard TextFormField to avoid "focusNode not defined"
-                            fieldViewBuilder: (context, textController,
-                                focusNode, onFieldSubmitted) {
-                              return TextFormField(
-                                controller: textController,
-                                focusNode: focusNode,
-                                decoration: InputDecoration(
-                                  labelText: 'Magaca Macmiilka (Raadi...)',
-                                  prefixIcon:
-                                      const Icon(Ionicons.search_outline),
-                                  filled: true,
-                                  fillColor: Theme.of(context)
-                                      .scaffoldBackgroundColor
-                                      .withOpacity(0.5),
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                    borderSide:
-                                        BorderSide(color: Colors.grey.shade300),
-                                  ),
-                                  enabledBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                    borderSide:
-                                        BorderSide(color: Colors.grey.shade300),
-                                  ),
-                                  focusedBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                    borderSide: BorderSide(
-                                        color: Theme.of(context).primaryColor,
-                                        width: 2.0),
-                                  ),
-                                ),
-                                onChanged: (val) {
-                                  _selectedCustomerName = val;
-                                  // Reset ID if user types a new name manually
-                                  if (_selectedCustomerId != null) {
-                                    setState(() {
-                                      _selectedCustomerId = null;
-                                      _existingDebt = 0.0;
-                                    });
-                                  }
-                                },
-                                validator: (v) => (v == null || v.isEmpty)
-                                    ? 'Magaca waa loo baahan yahay'
-                                    : null,
-                              );
-                            },
-                            optionsViewBuilder: (context, onSelected, options) {
-                              return Align(
-                                alignment: Alignment.topLeft,
-                                child: Material(
-                                  elevation: 4.0,
-                                  borderRadius: BorderRadius.circular(12),
-                                  child: Container(
-                                    width: constraints.maxWidth,
-                                    constraints:
-                                        const BoxConstraints(maxHeight: 200),
-                                    decoration: BoxDecoration(
-                                        color: Colors.white,
-                                        borderRadius:
-                                            BorderRadius.circular(12)),
-                                    child: ListView.builder(
-                                      padding: EdgeInsets.zero,
-                                      shrinkWrap: true,
-                                      itemCount: options.length,
-                                      itemBuilder:
-                                          (BuildContext context, int index) {
-                                        final Customer option =
-                                            options.elementAt(index);
-                                        return ListTile(
-                                          leading: const CircleAvatar(
-                                            backgroundColor: Colors.blueAccent,
-                                            radius: 16,
-                                            child: Icon(Ionicons.person,
-                                                color: Colors.white, size: 16),
-                                          ),
-                                          title: Text(option.name,
-                                              style: GoogleFonts.poppins(
-                                                  fontSize: 14,
-                                                  fontWeight: FontWeight.w600)),
-                                          subtitle: Text(option.phone,
-                                              style: GoogleFonts.poppins(
-                                                  fontSize: 12)),
-                                          onTap: () => onSelected(option),
-                                        );
-                                      },
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
-                          );
-                        }),
-
-                        // Debt Warning Box
-                        if (_existingDebt > 0)
-                          Container(
-                            margin: const EdgeInsets.only(top: 12),
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: Colors.red.shade50,
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: Colors.red.shade200),
-                            ),
-                            child: Row(
-                              children: [
-                                const Icon(Ionicons.alert_circle,
-                                    color: Colors.red),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    "DIGNIIN: Macmiilkan horey waxa loogu lahaa $_existingDebtCurrency $_existingDebt",
-                                    style: GoogleFonts.poppins(
-                                        color: Colors.red.shade800,
-                                        fontWeight: FontWeight.w500,
-                                        fontSize: 13),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-
-                        const SizedBox(height: 12),
-                        AppTextField(
-                          controller: _phoneController,
-                          label: 'Lambarka Taleefoonka',
-                          icon: Ionicons.call_outline,
-                          keyboardType: TextInputType.phone,
-                          validator: (v) => (v == null || v.isEmpty)
-                              ? 'Taleefanka waa loo baahan yahay'
-                              : null,
-                        ),
-                        const SizedBox(height: 12),
-                        AppTextField(
-                          controller: _whatsappController,
-                          label: 'WhatsApp (Ikhtiyaari)',
-                          icon: Ionicons.logo_whatsapp,
-                          keyboardType: TextInputType.phone,
-                          isOptional: true,
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // --- SECTION 2: DEBT DETAILS ---
-                  SectionCard(
-                    title: "Faahfaahinta Deynta",
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 8.0),
-                          child: Text("Lacagta",
-                              style: GoogleFonts.poppins(
-                                  fontSize: 16, fontWeight: FontWeight.w500)),
-                        ),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: availableCurrencies
-                              .map((c) => _buildDynamicChoiceChip(
-                                      c, _selectedCurrency == c, (selected) {
-                                    if (selected)
-                                      setState(() => _selectedCurrency = c);
-                                  }))
-                              .toList(),
-                        ),
-                        const SizedBox(height: 16),
-                        AppTextField(
-                          controller: _amountController,
-                          label: 'Cadadka Deynta',
-                          prefix: Text(
-                              '${_selectedCurrency == 'USD' ? '\$' : _selectedCurrency} '),
-                          keyboardType: TextInputType.number,
-                          inputFormatters: [
-                            FilteringTextInputFormatter.allow(
-                                RegExp(r'^\d*\.?\d*$'))
-                          ],
-                          validator: (value) {
-                            if (value == null || value.isEmpty)
-                              return 'Cadadka waa loo baahan yahay';
-                            return null;
-                          },
-                        ),
-                        const SizedBox(height: 12),
-                        AppTextField(
-                          controller: _reasonController,
-                          label: 'Sababta Deynta',
-                          icon: Ionicons.information_circle_outline,
-                          validator: (v) => (v == null || v.isEmpty)
-                              ? 'Sababta waa loo baahan yahay'
-                              : null,
-                        ),
-                        const SizedBox(height: 12),
-                        InkWell(
-                          onTap: () => _selectDate(context),
-                          child: InputDecorator(
+                        // 🔥 THE FIX: Using standard TextFormField to avoid "focusNode not defined"
+                        fieldViewBuilder: (context, textController, focusNode,
+                            onFieldSubmitted) {
+                          return TextFormField(
+                            controller: textController,
+                            focusNode: focusNode,
                             decoration: InputDecoration(
-                              labelText: 'Taariikhda Deynta',
-                              prefixIcon: const Icon(Ionicons.calendar_outline),
+                              labelText: 'Magaca Macmiilka (Raadi...)',
+                              prefixIcon: const Icon(Ionicons.search_outline),
+                              filled: true,
+                              fillColor: Theme.of(context)
+                                  .scaffoldBackgroundColor
+                                  .withOpacity(0.5),
                               border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12)),
+                                borderRadius: BorderRadius.circular(12),
+                                borderSide:
+                                    BorderSide(color: Colors.grey.shade300),
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                                borderSide:
+                                    BorderSide(color: Colors.grey.shade300),
+                              ),
+                              focusedBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                                borderSide: BorderSide(
+                                    color: Theme.of(context).primaryColor,
+                                    width: 2.0),
+                              ),
                             ),
-                            child: Text(DateFormat('dd MMMM yyyy')
-                                .format(_selectedDate)),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                            onChanged: (val) {
+                              _selectedCustomerName = val;
+                              // Reset ID if user types a new name manually
+                              if (_selectedCustomerId != null) {
+                                setState(() {
+                                  _selectedCustomerId = null;
+                                  _existingDebt = 0.0;
+                                });
+                              }
+                            },
+                            validator: (v) => (v == null || v.isEmpty)
+                                ? 'Magaca waa loo baahan yahay'
+                                : null,
+                          );
+                        },
+                        optionsViewBuilder: (context, onSelected, options) {
+                          return Align(
+                            alignment: Alignment.topLeft,
+                            child: Material(
+                              elevation: 4.0,
+                              borderRadius: BorderRadius.circular(12),
+                              child: Container(
+                                width: constraints.maxWidth,
+                                constraints:
+                                    const BoxConstraints(maxHeight: 200),
+                                decoration: BoxDecoration(
+                                    color: Colors.white,
+                                    borderRadius: BorderRadius.circular(12)),
+                                child: ListView.builder(
+                                  padding: EdgeInsets.zero,
+                                  shrinkWrap: true,
+                                  itemCount: options.length,
+                                  itemBuilder:
+                                      (BuildContext context, int index) {
+                                    final Customer option =
+                                        options.elementAt(index);
+                                    return ListTile(
+                                      leading: const CircleAvatar(
+                                        backgroundColor: Colors.blueAccent,
+                                        radius: 16,
+                                        child: Icon(Ionicons.person,
+                                            color: Colors.white, size: 16),
+                                      ),
+                                      title: Text(option.name,
+                                          style: GoogleFonts.poppins(
+                                              fontSize: 14,
+                                              fontWeight: FontWeight.w600)),
+                                      subtitle: Text(option.phone,
+                                          style: GoogleFonts.poppins(
+                                              fontSize: 12)),
+                                      onTap: () => onSelected(option),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      );
+                    }),
 
-                  // --- SECTION 3: NOTES ---
-                  SectionCard(
-                    title: "Xusuusin (Ikhtiyaari)",
-                    child: AppTextField(
-                      controller: _notesController,
-                      label: 'Xasuusin gaar ah...',
-                      maxLines: 3,
+                    // Debt Warning Box
+                    if (_existingDebt > 0)
+                      Container(
+                        margin: const EdgeInsets.only(top: 12),
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.red.shade200),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Ionicons.alert_circle,
+                                color: Colors.red),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                "DIGNIIN: Macmiilkan horey waxa loogu lahaa $_existingDebtCurrency $_existingDebt",
+                                style: GoogleFonts.poppins(
+                                    color: Colors.red.shade800,
+                                    fontWeight: FontWeight.w500,
+                                    fontSize: 13),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+
+                    const SizedBox(height: 12),
+                    AppTextField(
+                      controller: _phoneController,
+                      label: 'Lambarka Taleefoonka',
+                      icon: Ionicons.call_outline,
+                      keyboardType: TextInputType.phone,
+                      validator: (v) => (v == null || v.isEmpty)
+                          ? 'Taleefanka waa loo baahan yahay'
+                          : null,
+                    ),
+                    const SizedBox(height: 12),
+                    AppTextField(
+                      controller: _whatsappController,
+                      label: 'WhatsApp (Ikhtiyaari)',
+                      icon: Ionicons.logo_whatsapp,
+                      keyboardType: TextInputType.phone,
                       isOptional: true,
                     ),
-                  ),
-
-                  const SizedBox(height: 20),
-
-                  PrimaryButton(
-                    text: 'Kaydi Daynta',
-                    icon: Ionicons.save_outline,
-                    onPressed: () => _saveDebtor(availableCurrencies),
-                    isLoading: _isSaving,
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-          );
-        },
-      ),
-    );
+
+              // --- SECTION 2: DEBT DETAILS ---
+              SectionCard(
+                title: "Faahfaahinta Deynta",
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8.0),
+                      child: Text("Lacagta",
+                          style: GoogleFonts.poppins(
+                              fontSize: 16, fontWeight: FontWeight.w500)),
+                    ),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: _availableCurrencies
+                          .map((c) => _buildDynamicChoiceChip(
+                                  c, _selectedCurrency == c, (selected) {
+                                if (selected) {
+                                  setState(() => _selectedCurrency = c);
+                                }
+                              }))
+                          .toList(),
+                    ),
+                    const SizedBox(height: 16),
+                    AppTextField(
+                      controller: _amountController,
+                      label: 'Cadadka Deynta',
+                      prefix: Text(
+                          '${_selectedCurrency == 'USD' ? '\$' : _selectedCurrency} '),
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [
+                        FilteringTextInputFormatter.allow(
+                            RegExp(r'^\d*\.?\d*$'))
+                      ],
+                      validator: (value) {
+                        if (value == null || value.isEmpty) {
+                          return 'Cadadka waa loo baahan yahay';
+                        }
+                        return null;
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    AppTextField(
+                      controller: _reasonController,
+                      label: 'Sababta Deynta',
+                      icon: Ionicons.information_circle_outline,
+                      validator: (v) => (v == null || v.isEmpty)
+                          ? 'Sababta waa loo baahan yahay'
+                          : null,
+                    ),
+                    const SizedBox(height: 12),
+                    InkWell(
+                      onTap: () => _selectDate(context),
+                      child: InputDecorator(
+                        decoration: InputDecoration(
+                          labelText: 'Taariikhda Deynta',
+                          prefixIcon: const Icon(Ionicons.calendar_outline),
+                          border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12)),
+                        ),
+                        child: Text(
+                            DateFormat('dd MMMM yyyy').format(_selectedDate)),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+              // --- SECTION 3: NOTES ---
+              SectionCard(
+                title: "Xusuusin (Ikhtiyaari)",
+                child: AppTextField(
+                  controller: _notesController,
+                  label: 'Xasuusin gaar ah...',
+                  maxLines: 3,
+                  isOptional: true,
+                ),
+              ),
+
+              const SizedBox(height: 20),
+
+              PrimaryButton(
+                text: 'Kaydi Daynta',
+                icon: Ionicons.save_outline,
+                onPressed: () => _saveDebtor(_availableCurrencies),
+                isLoading: _isSaving,
+              ),
+            ],
+          ), // Ends Column
+        ), // Ends Form
+      ), // Ends SingleChildScrollView
+    ); // Ends Scaffold
   }
 }
 
+// -------------------------------------------------------------
+// Skeleton Loading (Kept for future use, safe to leave here)
+// -------------------------------------------------------------
 class _DebitSkeleton extends StatelessWidget {
   const _DebitSkeleton();
   Widget _box({required double height, double? width}) {

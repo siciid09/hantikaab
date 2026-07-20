@@ -1,6 +1,7 @@
 // File: lib/app/screens/reports_screen.dart
 
 import 'dart:async';
+import 'package:hantikaab/app/providers/brach.dart'; // 🔥 ADDED: For Localized View
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
@@ -131,6 +132,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   String _selectedDateFilter = "Bishan";
   String _selectedCurrency = 'USD';
   String _currentSectionFilter = "All"; // Filter State
+  String _currentBranchId = ''; // 🔥 FIX: Added Branch Tracking Variable
   final Color _primaryBlue = const Color(0xFF0b65dd);
 
   late DateTime _startDate;
@@ -147,12 +149,22 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+
+    // 🔥 FIX: Listen to active branch changes
+    final activeBranchId =
+        Provider.of<BranchProvider>(context).currentBranch?.id ?? 'all';
+
     if (!_dataInitialized) {
+      _currentBranchId = activeBranchId;
       _apiService = Provider.of<ApiService>(context, listen: false);
       _settingsStream = _apiService.getSettingsStream();
       _updateDateRangeLocal();
       _fetchAnalyticsData();
       _dataInitialized = true;
+    } else if (_currentBranchId != activeBranchId) {
+      // 🔥 FIX: Refresh instantly if Admin switches locations in the dropdown
+      _currentBranchId = activeBranchId;
+      _fetchAnalyticsData();
     }
   }
 
@@ -367,7 +379,8 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   void _fetchAnalyticsData() {
     setState(() {
       _analyticsDataFuture = _apiService
-          .getAnalyticsPageData(_startDate, _endDate, _selectedCurrency)
+          .getAnalyticsPageData(_startDate, _endDate, _selectedCurrency,
+              branchId: _currentBranchId) // 🔥 FIX: Passed Location Here
           .then((data) {
         _currentData = data;
         return data;
@@ -397,7 +410,12 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
             color: Colors.white,
             borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
           ),
-          padding: const EdgeInsets.all(24),
+          padding: EdgeInsets.only(
+            left: 24,
+            right: 24,
+            top: 24,
+            bottom: MediaQuery.of(context).padding.bottom + 40,
+          ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -534,159 +552,255 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
           return RefreshIndicator(
             onRefresh: _handleRefresh,
             child: ListView(
-              padding: EdgeInsets.zero,
+              padding: const EdgeInsets.only(bottom: 120.0),
               children: [
                 _buildHeader(isDarkMode),
-                FutureBuilder<AnalyticsPageData>(
-                  future: _analyticsDataFuture,
-                  builder: (context, snapshot) {
-                    if (snapshot.connectionState == ConnectionState.waiting) {
-                      return _buildCompleteSkeleton();
-                    }
-                    if (snapshot.hasError) {
-                      return Center(
-                          child: Padding(
-                        padding: const EdgeInsets.all(20),
-                        child: Text("Error: ${snapshot.error}"),
-                      ));
-                    }
-                    if (!snapshot.hasData) {
-                      return const Center(child: Text("No Data"));
-                    }
-
-                    final data = snapshot.data!;
-                    _currentData = data;
-
-                    // -- Data Extraction (Using SafeParser) --
-                    // Finance
-                    final financeKpis = data.financeData['kpis'] as List? ?? [];
-                    final totalRevenue = financeKpis.isNotEmpty
-                        ? SafeParser.numVal(financeKpis[0]['value'])
-                        : 0.0;
-                    final totalExpenses = financeKpis.length > 1
-                        ? SafeParser.numVal(financeKpis[1]['value'])
-                        : 0.0;
-                    final netProfit = financeKpis.length > 2
-                        ? SafeParser.numVal(financeKpis[2]['value'])
-                        : 0.0;
-                    final expenseBreakdown = (data.financeData['tables']
-                            ?['expenseBreakdown'] as List? ??
-                        []);
-
-                    // Sales
-                    final salesTrend =
-                        (data.salesData['charts']?['salesTrend'] as List? ??
-                            []);
-                    final paymentMethods =
-                        (data.salesData['charts']?['paymentMethods'] as List? ??
-                            []);
-                    final salesByCategory = (data.salesData['tables']
-                            ?['salesByCategory'] as List? ??
-                        []);
-                    final salesKPIs = data.salesData['kpis'] as List? ?? [];
-                    final totalTxns = salesKPIs.length > 2
-                        ? SafeParser.numVal(salesKPIs[2]['value'])
-                        : 0;
-
-                    // Inventory
-                    final fastMoving =
-                        (data.inventoryData['tables']?['fastMoving'] as List? ??
-                            []);
-                    final slowMoving =
-                        (data.inventoryData['tables']?['slowMoving'] as List? ??
-                            []);
-                    final lowStock =
-                        (data.inventoryData['tables']?['lowStock'] as List? ??
-                            []);
-                    final stockValuation = (data.inventoryData['tables']
-                            ?['stockValuation'] as List? ??
-                        []);
-                    final stockValueByCategory = (data.inventoryData['charts']
-                            ?['stockValueByCategory'] as List? ??
-                        []);
-
-                    // Calculate Stock Total Value correctly
-                    double totalStockValue = 0;
-                    for (var v in stockValuation) {
-                      totalStockValue += SafeParser.numVal(v['value']);
-                    }
-
-                    // HR
-                    final staffIncomes =
-                        (data.hrData['tables']?['staffIncomes'] as List? ?? []);
-                    final staffExpenses =
-                        (data.hrData['tables']?['staffExpenses'] as List? ??
-                            []);
-
-                    // Customers & Suppliers
-                    final topCustomers = (data.customersData['tables']
-                            ?['topCustomers'] as List? ??
-                        []);
-                    final topSuppliers = (data.customersData['tables']
-                            ?['topSuppliers'] as List? ??
-                        []);
-
-                    // Debts
-                    final debtsKpis = (data.debtsData['kpis'] as List? ?? []);
-                    final totalOutstanding = debtsKpis.isNotEmpty
-                        ? SafeParser.numVal(debtsKpis[0]['value'])
-                        : 0.0;
-                    final totalCollected = debtsKpis.length > 1
-                        ? SafeParser.numVal(debtsKpis[1]['value'])
-                        : 0.0;
-                    final topDebtors =
-                        (data.debtsData['tables']?['topDebtors'] as List? ??
-                            []);
-
-                    return Padding(
-                      padding: const EdgeInsets.all(16.0),
+                if (_endDate.difference(_startDate).inDays > 90)
+                  Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Container(
+                      padding: const EdgeInsets.all(24),
+                      decoration: BoxDecoration(
+                          gradient: LinearGradient(colors: [
+                            Colors.blue.shade900,
+                            Colors.blue.shade700
+                          ]),
+                          borderRadius: BorderRadius.circular(20),
+                          boxShadow: [
+                            BoxShadow(
+                                color: Colors.blue.withOpacity(0.3),
+                                blurRadius: 10,
+                                offset: const Offset(0, 5))
+                          ]),
                       child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          _buildDateFilterBar(),
-                          const SizedBox(height: 24),
-                          _SectionHeader(title: "Dulmar Guud (Overview)"),
+                          const Icon(Ionicons.desktop_outline,
+                              color: Colors.white, size: 50),
                           const SizedBox(height: 16),
-                          _buildExecutiveOverview(totalRevenue, totalExpenses,
-                              netProfit, totalOutstanding),
-                          const SizedBox(height: 30),
-                          _SectionHeader(title: "Isbedelka Iibka (Trends)"),
-                          const SizedBox(height: 16),
-                          _ModernChartCard(
-                              data: salesTrend, color: _primaryBlue),
-                          const SizedBox(height: 30),
-                          _buildSectionFilter(),
+                          Text("Warbixin Ballaadhan (90+ Days)",
+                              style: GoogleFonts.poppins(
+                                  color: Colors.white,
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.bold),
+                              textAlign: TextAlign.center),
+                          const SizedBox(height: 8),
+                          Text(
+                              "Si aad u aragto falanqaynta ka badan 3 bilood, fadlan isticmaal web-ka.",
+                              style: GoogleFonts.poppins(
+                                  color: Colors.white70, fontSize: 13),
+                              textAlign: TextAlign.center),
                           const SizedBox(height: 24),
-                          ..._buildFilteredContent(
-                            filter: _currentSectionFilter,
-                            revenue: totalRevenue,
-                            expenses: totalExpenses,
-                            profit: netProfit,
-                            outstanding: totalOutstanding,
-                            collected: totalCollected,
-                            stockValue: totalStockValue,
-                            salesTrend: salesTrend,
-                            staffIncomes: staffIncomes,
-                            staffExpenses: staffExpenses,
-                            fastMoving: fastMoving,
-                            slowMoving: slowMoving,
-                            lowStock: lowStock,
-                            topCustomers: topCustomers,
-                            topSuppliers: topSuppliers,
-                            paymentMethods: paymentMethods,
-                            salesByCategory: salesByCategory,
-                            expenseBreakdown: expenseBreakdown,
-                            stockValuation: stockValuation,
-                            stockValueByCategory: stockValueByCategory,
-                            topDebtors: topDebtors,
-                            totalTxns: totalTxns.toInt(),
-                          ),
-                          const SizedBox(height: 50),
+                          SizedBox(
+                            width: double.infinity,
+                            child: ElevatedButton.icon(
+                              onPressed: () => launchUrl(
+                                  Uri.parse(
+                                      "https://hantikaab.online/dashboard"),
+                                  mode: LaunchMode.externalApplication),
+                              icon: const Icon(Ionicons.globe_outline,
+                                  color: Colors.blue),
+                              label: const Text("Visit Web Version",
+                                  style: TextStyle(
+                                      color: Colors.blue,
+                                      fontWeight: FontWeight.bold)),
+                              style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.white,
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 14),
+                                  shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(12))),
+                            ),
+                          )
                         ],
                       ),
-                    );
-                  },
-                ),
+                    ),
+                  )
+                else
+                  FutureBuilder<AnalyticsPageData>(
+                    // 🔥 FIX: Forces UI to wipe old data on branch switch
+                    key: ValueKey(_currentBranchId),
+                    future: _analyticsDataFuture,
+                    builder: (context, snapshot) {
+                      if (snapshot.connectionState == ConnectionState.waiting) {
+                        return _buildCompleteSkeleton();
+                      }
+                      if (snapshot.hasError) {
+                        return Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(30),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                const Icon(Ionicons.server_outline,
+                                    color: Colors.red, size: 60),
+                                const SizedBox(height: 16),
+                                Text("Server Error",
+                                    style: GoogleFonts.poppins(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.bold)),
+                                const SizedBox(height: 8),
+                                Text(
+                                    "Khadka internet-ka ama server-ka cillad ayaa ku timid. Fadlan isku day mar kale.",
+                                    textAlign: TextAlign.center,
+                                    style: GoogleFonts.poppins(
+                                        color: Colors.grey, fontSize: 13)),
+                                const SizedBox(height: 24),
+                                ElevatedButton.icon(
+                                  onPressed: _fetchAnalyticsData,
+                                  icon: const Icon(Ionicons.refresh,
+                                      color: Colors.white),
+                                  label: const Text("Retry Connection",
+                                      style: TextStyle(color: Colors.white)),
+                                  style: ElevatedButton.styleFrom(
+                                      backgroundColor: Colors.black,
+                                      shape: RoundedRectangleBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(12))),
+                                )
+                              ],
+                            ),
+                          ),
+                        );
+                      }
+                      if (!snapshot.hasData) {
+                        return const Center(child: Text("No Data"));
+                      }
+
+                      final data = snapshot.data!;
+                      _currentData = data;
+
+                      // -- Data Extraction (Using SafeParser) --
+                      // Finance
+                      final financeKpis =
+                          data.financeData['kpis'] as List? ?? [];
+                      final totalRevenue = financeKpis.isNotEmpty
+                          ? SafeParser.numVal(financeKpis[0]['value'])
+                          : 0.0;
+                      final totalExpenses = financeKpis.length > 1
+                          ? SafeParser.numVal(financeKpis[1]['value'])
+                          : 0.0;
+                      final netProfit = financeKpis.length > 2
+                          ? SafeParser.numVal(financeKpis[2]['value'])
+                          : 0.0;
+                      final expenseBreakdown = (data.financeData['tables']
+                              ?['expenseBreakdown'] as List? ??
+                          []);
+
+                      // Sales
+                      final salesTrend =
+                          (data.salesData['charts']?['salesTrend'] as List? ??
+                              []);
+                      final paymentMethods = (data.salesData['charts']
+                              ?['paymentMethods'] as List? ??
+                          []);
+                      final salesByCategory = (data.salesData['tables']
+                              ?['salesByCategory'] as List? ??
+                          []);
+                      final salesKPIs = data.salesData['kpis'] as List? ?? [];
+                      final totalTxns = salesKPIs.length > 2
+                          ? SafeParser.numVal(salesKPIs[2]['value'])
+                          : 0;
+
+                      // Inventory
+                      final fastMoving = (data.inventoryData['tables']
+                              ?['fastMoving'] as List? ??
+                          []);
+                      final slowMoving = (data.inventoryData['tables']
+                              ?['slowMoving'] as List? ??
+                          []);
+                      final lowStock =
+                          (data.inventoryData['tables']?['lowStock'] as List? ??
+                              []);
+                      final stockValuation = (data.inventoryData['tables']
+                              ?['stockValuation'] as List? ??
+                          []);
+                      final stockValueByCategory = (data.inventoryData['charts']
+                              ?['stockValueByCategory'] as List? ??
+                          []);
+
+                      // Calculate Stock Total Value correctly
+                      double totalStockValue = 0;
+                      for (var v in stockValuation) {
+                        totalStockValue += SafeParser.numVal(v['value']);
+                      }
+
+                      // HR
+                      final staffIncomes =
+                          (data.hrData['tables']?['staffIncomes'] as List? ??
+                              []);
+                      final staffExpenses =
+                          (data.hrData['tables']?['staffExpenses'] as List? ??
+                              []);
+
+                      // Customers & Suppliers
+                      final topCustomers = (data.customersData['tables']
+                              ?['topCustomers'] as List? ??
+                          []);
+                      final topSuppliers = (data.customersData['tables']
+                              ?['topSuppliers'] as List? ??
+                          []);
+
+                      // Debts
+                      final debtsKpis = (data.debtsData['kpis'] as List? ?? []);
+                      final totalOutstanding = debtsKpis.isNotEmpty
+                          ? SafeParser.numVal(debtsKpis[0]['value'])
+                          : 0.0;
+                      final totalCollected = debtsKpis.length > 1
+                          ? SafeParser.numVal(debtsKpis[1]['value'])
+                          : 0.0;
+                      final topDebtors =
+                          (data.debtsData['tables']?['topDebtors'] as List? ??
+                              []);
+
+                      return Padding(
+                        padding: const EdgeInsets.all(16.0),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _buildDateFilterBar(),
+                            const SizedBox(height: 24),
+                            _SectionHeader(title: "Dulmar Guud (Overview)"),
+                            const SizedBox(height: 16),
+                            _buildExecutiveOverview(totalRevenue, totalExpenses,
+                                netProfit, totalOutstanding),
+                            const SizedBox(height: 30),
+                            _SectionHeader(title: "Isbedelka Iibka (Trends)"),
+                            const SizedBox(height: 16),
+                            _ModernChartCard(
+                                data: salesTrend, color: _primaryBlue),
+                            const SizedBox(height: 30),
+                            _buildSectionFilter(),
+                            const SizedBox(height: 24),
+                            ..._buildFilteredContent(
+                              filter: _currentSectionFilter,
+                              revenue: totalRevenue,
+                              expenses: totalExpenses,
+                              profit: netProfit,
+                              outstanding: totalOutstanding,
+                              collected: totalCollected,
+                              stockValue: totalStockValue,
+                              salesTrend: salesTrend,
+                              staffIncomes: staffIncomes,
+                              staffExpenses: staffExpenses,
+                              fastMoving: fastMoving,
+                              slowMoving: slowMoving,
+                              lowStock: lowStock,
+                              topCustomers: topCustomers,
+                              topSuppliers: topSuppliers,
+                              paymentMethods: paymentMethods,
+                              salesByCategory: salesByCategory,
+                              expenseBreakdown: expenseBreakdown,
+                              stockValuation: stockValuation,
+                              stockValueByCategory: stockValueByCategory,
+                              topDebtors: topDebtors,
+                              totalTxns: totalTxns.toInt(),
+                            ),
+                            const SizedBox(height: 50),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
               ],
             ),
           );
@@ -1402,12 +1516,14 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   }
 
   Widget _MetricCard(String title, String value, IconData icon, Color color) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-          color: Theme.of(context).cardColor,
+          // 🔥 COLORS FIX: Gives each of the 4 cards their own unique tinted background
+          color: isDark ? color.withOpacity(0.15) : color.withOpacity(0.08),
           borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: Colors.grey.withOpacity(0.1)),
+          border: Border.all(color: color.withOpacity(0.3)),
           boxShadow: [
             BoxShadow(
                 color: color.withOpacity(0.08),

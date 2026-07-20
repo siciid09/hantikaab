@@ -11,12 +11,13 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:hantikaab/app/auth/wrapper.dart';
-import 'package:hantikaab/app/market/mainct.dart' hide brandBlue;
+import 'package:hantikaab/app/market/nav.dart' hide brandBlue;
 import 'package:hantikaab/app/market/orders.dart' hide brandBlue;
 import 'package:hantikaab/app/market/storeslist.dart';
 import 'package:hantikaab/app/providers/brach.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/services/api_service.dart';
 import 'package:hantikaab/app/screens/activitylog.dart';
 import 'package:hantikaab/app/screens/backupres.dart';
 import 'package:hantikaab/app/screens/calculator.dart';
@@ -26,7 +27,7 @@ import 'package:hantikaab/theme.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:hantikaab/app/screens/support.dart';
-
+import 'package:flutter/services.dart';
 // --- Main App Screen Imports ---
 import 'package:hantikaab/app/screens/dashboard_screen.dart';
 import 'package:hantikaab/app/screens/reports_screen.dart';
@@ -89,12 +90,22 @@ class _MainScreenState extends State<MainScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkNewUserAlert();
       _initNotificationStream();
-      final auth = Provider.of<AppAuthProvider>(context, listen: false);
-      if (auth.storeId != null) {
-        Provider.of<BranchProvider>(context, listen: false)
-            .fetchBranches(auth.storeId!);
-      }
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 🔥 CRITICAL FIX: Reactively listen to AuthProvider. If the user's role
+    // updates from 'user' (cached) to 'admin' (live), the branch dropdown instantly unlocks!
+    final auth = Provider.of<AppAuthProvider>(context);
+    if (auth.storeId != null) {
+      // fetchBranches is now safely guarded to cost strictly 1 Read per role change
+      Provider.of<BranchProvider>(context, listen: false).fetchBranches(
+          auth.storeId!,
+          auth.user?.role ?? 'user',
+          auth.user?.assignedBranchId ?? 'all');
+    }
   }
 
   void _initNotificationStream() {
@@ -179,6 +190,49 @@ class _MainScreenState extends State<MainScreen> {
     }
   }
 
+// 🔥 NEW: Modern Exit Confirmation Dialog
+  Future<void> _handleBackPress() async {
+    final shouldExit = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Row(
+          children: [
+            Icon(Ionicons.exit_outline, color: Colors.red.shade400),
+            const SizedBox(width: 8),
+            Text("Bixid (Exit)",
+                style: GoogleFonts.poppins(
+                    fontWeight: FontWeight.bold, fontSize: 18)),
+          ],
+        ),
+        content: Text("Ma hubtaa inaad ka baxdo app-ka?",
+            style: GoogleFonts.poppins()),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child:
+                Text("Kansal", style: GoogleFonts.poppins(color: Colors.grey)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red.shade600,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8)),
+            ),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: Text("Haa, Bax",
+                style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+
+    if (shouldExit == true) {
+      SystemNavigator.pop(); // 💥 Completely kills the app from RAM
+    }
+  }
+
   void _onItemTapped(int index) {
     if (index < _pages.length) {
       setState(() {
@@ -245,6 +299,13 @@ class _MainScreenState extends State<MainScreen> {
                           context,
                           MaterialPageRoute(
                               builder: (context) => const AddProductScreen()))),
+                  // 🔥 NEW: INVENTORY BUTTON IN THE POPUP
+                  _buildMenuOption(context, Ionicons.layers_outline,
+                      'Inventory', Colors.cyan.shade700,
+                      onTapPage: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (context) => const InventoryScreen()))),
                   _buildMenuOption(context, Ionicons.document_text_outline,
                       'Invoice', Colors.teal,
                       onTapPage: () => Navigator.push(
@@ -276,16 +337,24 @@ class _MainScreenState extends State<MainScreen> {
                                   const MerchantOrdersScreen()))),
                   _buildMenuOption(context, Ionicons.eye_outline,
                       'Public Store', Colors.blueGrey, onTapPage: () {
-                    // Fetch the live logged-in user's store ID and name
                     final auth =
                         Provider.of<AppAuthProvider>(context, listen: false);
+                    // Grab the actual store name from your branch provider
+                    final branchProv =
+                        Provider.of<BranchProvider>(context, listen: false);
+                    final actualStoreName = branchProv.branches.isNotEmpty
+                        ? branchProv.branches.first.name
+                        : 'My Store';
+
                     Navigator.push(
                         context,
                         MaterialPageRoute(
                             builder: (context) => StoreDetailScreen(
                                 storeId:
                                     auth.storeId ?? auth.user?.storeId ?? '',
-                                storeName: auth.user?.name ?? 'My Store')));
+                                storeName:
+                                    actualStoreName // ✅ Now it passes the real business name
+                                )));
                   }),
                 ],
               ),
@@ -326,171 +395,279 @@ class _MainScreenState extends State<MainScreen> {
   @override
   Widget build(BuildContext context) {
     final appUser = Provider.of<AppAuthProvider>(context).user;
+// 🔥 Permission check: only admin and manager can see branch tools
+    final bool canManageBranches =
+        appUser?.role == 'admin' || appUser?.role == 'manager';
     final displayName = appUser?.name ?? 'User';
     final themeProvider = Provider.of<ThemeProvider>(context);
 
-    return Scaffold(
-      key: _scaffoldKey,
-      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+    // 🔥 NEW: PopScope intercepts the hardware back button
+    return PopScope(
+      canPop: false, // Prevents default back action
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) return;
 
-      // ---------------------------------------------------------
-      // 🔥 FIX: SAFE LOGOUT LOGIC APPLIED HERE
-      // ---------------------------------------------------------
-      drawer: CustomDrawer(
-        onNavigateToTab: (index) {
-          Navigator.pop(context); // Close drawer first
-          _onItemTapped(index);
-        },
+        if (_selectedIndex != 0) {
+          // If NOT on Home Tab -> Send them to Home Tab
+          setState(() {
+            _selectedIndex = 0;
+          });
+        } else {
+          // If ON Home Tab -> Ask to Exit
+          _handleBackPress();
+        }
+      },
+      child: Scaffold(
+        key: _scaffoldKey,
+        backgroundColor: Theme.of(context).scaffoldBackgroundColor,
 
-        // 1. CLEAR THE UI STACK
-        // This closes the drawer and any open dialogs/sheets immediately.
-        // It forces the app back to the "Root" (AuthWrapper).
-        // 1. THE NUCLEAR RESET: Wipe all screens from RAM and restart at AuthWrapper
-        // 🛡️ THE NUCLEAR RESET: Wipe all screens from RAM and restart at AuthWrapper
-        onLogout: () {
-          Navigator.of(context).pushAndRemoveUntil(
-            MaterialPageRoute(builder: (context) => const AuthWrapper()),
-            (route) =>
-                false, // This deletes all "Recent" screens from memory (RAM)
-          );
+        // ---------------------------------------------------------
+        // 🔥 FIX: SAFE LOGOUT LOGIC APPLIED HERE
+        // ---------------------------------------------------------
+        drawer: CustomDrawer(
+          onNavigateToTab: (index) {
+            Navigator.pop(context); // Close drawer first
+            _onItemTapped(index);
+          },
 
-          // Clear session data and listeners in the background
-          Provider.of<AppAuthProvider>(context, listen: false).signOut();
-        },
-      ),
-
-      // ---------------------------------------------------------
-      // REST OF YOUR CODE (UNTOUCHED)
-      // ---------------------------------------------------------
-      appBar: AppBar(
-        scrolledUnderElevation: 0.0,
-        elevation: 0,
-        leading: Builder(
-          builder: (context) => IconButton(
-            icon: const Icon(Ionicons.reorder_four_outline, size: 28),
-            onPressed: () => _scaffoldKey.currentState?.openDrawer(),
-            tooltip: 'Menu',
-          ),
-        ),
-        title: Consumer<BranchProvider>(
-          builder: (context, branchProv, child) {
-            if (branchProv.branches.isEmpty) {
-              return Text('Hello, $displayName!',
-                  style: Theme.of(context).appBarTheme.titleTextStyle);
-            }
-            return DropdownButtonHideUnderline(
-              child: DropdownButton<dynamic>(
-                value: branchProv.currentBranch,
-                icon: Icon(Ionicons.chevron_down_outline,
-                    color: Theme.of(context).iconTheme.color, size: 16),
-                style: Theme.of(context)
-                        .appBarTheme
-                        .titleTextStyle
-                        ?.copyWith(fontSize: 16) ??
-                    GoogleFonts.poppins(
-                        fontSize: 16, fontWeight: FontWeight.bold),
-                items: branchProv.branches
-                    .map((b) => DropdownMenuItem<dynamic>(
-                        value: b,
-                        child: Text(b.name, overflow: TextOverflow.ellipsis)))
-                    .toList(),
-                onChanged: (b) {
-                  if (b != null) branchProv.switchBranch(b);
-                },
-              ),
+          // 1. CLEAR THE UI STACK
+          // This closes the drawer and any open dialogs/sheets immediately.
+          // It forces the app back to the "Root" (AuthWrapper).
+          // 1. THE NUCLEAR RESET: Wipe all screens from RAM and restart at AuthWrapper
+          // 🛡️ THE NUCLEAR RESET: Wipe all screens from RAM and restart at AuthWrapper
+          onLogout: () {
+            Navigator.of(context).pushAndRemoveUntil(
+              MaterialPageRoute(builder: (context) => const AuthWrapper()),
+              (route) =>
+                  false, // This deletes all "Recent" screens from memory (RAM)
             );
+
+            // Clear session data and listeners in the background
+            Provider.of<AppAuthProvider>(context, listen: false).signOut();
           },
         ),
-        centerTitle: true,
-        actions: [
-          IconButton(
-            icon: const Icon(Ionicons.add_circle_outline),
-            tooltip: 'Add Branch',
-            onPressed: () {
-              final auth = Provider.of<AppAuthProvider>(context, listen: false);
-              final branchProv =
-                  Provider.of<BranchProvider>(context, listen: false);
-              _showAddBranchDialog(context, auth, branchProv);
-            },
+
+        // ---------------------------------------------------------
+        // REST OF YOUR CODE (UNTOUCHED)
+        // ---------------------------------------------------------
+        appBar: AppBar(
+          scrolledUnderElevation: 0.0,
+          elevation: 0,
+          leading: Builder(
+            builder: (context) => IconButton(
+              icon: const Icon(Ionicons.reorder_four_outline, size: 28),
+              onPressed: () => _scaffoldKey.currentState?.openDrawer(),
+              tooltip: 'Menu',
+            ),
           ),
-          IconButton(
-            icon: Icon(themeProvider.isDarkMode
-                ? Ionicons.sunny_outline
-                : Ionicons.moon_outline),
-            onPressed: () {
-              themeProvider.toggleTheme();
-            },
-            tooltip: 'Toggle Theme',
-          ),
-          StreamBuilder<int>(
-              stream: _notificationStream ?? Stream.value(0),
-              builder: (context, snapshot) {
-                int unreadCount = snapshot.data ?? 0;
-                return Stack(
-                  clipBehavior: Clip.none,
+          title: Consumer<BranchProvider>(
+            builder: (context, branchProv, child) {
+              // 🔥 1. NON-BLOCKING INLINE LOADER: Shows a tiny spinner while fetching branches!
+              if (branchProv.isLoading && branchProv.branches.isEmpty) {
+                return Row(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    IconButton(
-                      icon: const Icon(Ionicons.notifications_outline),
-                      onPressed: () {
-                        Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                                builder: (context) =>
-                                    const NotificationScreen())).then((_) {
-                          setState(() {});
-                        });
-                      },
-                      tooltip: 'Notifications',
+                    const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                          strokeWidth: 2, color: Colors.white70),
                     ),
-                    if (unreadCount > 0)
-                      Positioned(
-                        right: 8,
-                        top: 8,
-                        child: Container(
-                          padding: const EdgeInsets.all(4),
-                          decoration: const BoxDecoration(
-                              color: Colors.red, shape: BoxShape.circle),
-                          constraints:
-                              const BoxConstraints(minWidth: 16, minHeight: 16),
-                          child: Text(unreadCount > 9 ? '9+' : '$unreadCount',
-                              style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.bold),
-                              textAlign: TextAlign.center),
-                        ),
-                      ),
+                    const SizedBox(width: 8),
+                    Text('Loading...',
+                        style: GoogleFonts.poppins(
+                            color: Colors.white70, fontSize: 14)),
                   ],
                 );
-              }),
-          const SizedBox(width: 8),
-        ],
-      ),
-      body: IndexedStack(index: _selectedIndex, children: _pages),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () => _showAddMenu(context),
-        shape: const CircleBorder(),
-        elevation: 4.0,
-        backgroundColor: Theme.of(context).colorScheme.primary,
-        child: const Icon(Icons.add, color: Colors.white),
-      ),
-      floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
-      bottomNavigationBar: BottomAppBar(
-        shape: const CircularNotchedRectangle(),
-        notchMargin: 10.0,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4.0),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: <Widget>[
-              _buildNavItem(Ionicons.home_outline, Ionicons.home, 'Guudka', 0),
-              _buildNavItem(Ionicons.stats_chart_outline, Ionicons.stats_chart,
-                  'Falanqayn', 1),
-              const SizedBox(width: 40),
-              _buildNavItem(
-                  Ionicons.people_outline, Ionicons.people, 'Daymaha', 2),
-              _buildNavItem(Ionicons.cash_outline, Ionicons.cash, 'IIbka', 3),
-            ],
+              }
+
+              if (branchProv.branches.isEmpty) {
+                return Text('Hello, $displayName!',
+                    style: GoogleFonts.poppins(
+                        fontWeight: FontWeight.bold, fontSize: 16));
+              }
+
+              final currentBranchName =
+                  branchProv.currentBranch?.name ?? 'Main Branch';
+
+              // 🔥 IF ADMIN/MANAGER AND MULTIPLE BRANCHES: Show Modern Dropdown
+              if (canManageBranches && branchProv.branches.length > 1) {
+                return Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.15),
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(
+                        color: Colors.white.withOpacity(0.3), width: 1),
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<dynamic>(
+                      value: branchProv.currentBranch,
+                      dropdownColor: Theme.of(context).primaryColor,
+                      isDense: true,
+                      icon: const Padding(
+                        padding: EdgeInsets.only(left: 8.0),
+                        child: Icon(Ionicons.chevron_down,
+                            color: Colors.white, size: 16),
+                      ),
+                      style: GoogleFonts.poppins(
+                          color: Colors.white,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600),
+                      items: branchProv.branches
+                          .map((b) => DropdownMenuItem<dynamic>(
+                                value: b,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Ionicons.business_outline,
+                                        color: Colors.white70, size: 16),
+                                    const SizedBox(width: 8),
+                                    Text(b.name),
+                                  ],
+                                ),
+                              ))
+                          .toList(),
+                      onChanged: (b) {
+                        if (b != null) {
+                          final auth = Provider.of<AppAuthProvider>(context,
+                              listen: false);
+                          branchProv.switchBranch(b, auth.user?.role ?? 'user');
+                          setState(() {});
+                        }
+                      },
+                    ),
+                  ),
+                );
+              }
+
+              // 🔥 ELSE: Show Locked Modern Badge (For Standard Users or 1 Branch)
+              return Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                decoration: BoxDecoration(
+                  color: Colors.white.withOpacity(0.1),
+                  borderRadius: BorderRadius.circular(24),
+                  border: Border.all(
+                      color: Colors.white.withOpacity(0.2), width: 1),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Ionicons.business_outline,
+                        color: Colors.white70, size: 16),
+                    const SizedBox(width: 8),
+                    Text(currentBranchName,
+                        style: GoogleFonts.poppins(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600)),
+                    if (!canManageBranches) ...[
+                      const SizedBox(width: 8),
+                      Icon(Ionicons.lock_closed,
+                          color: Colors.white.withOpacity(0.5), size: 14),
+                    ]
+                  ],
+                ),
+              );
+            },
+          ),
+          centerTitle: true,
+          actions: [
+            // 🔥 Only show the PLUS icon if the user is an admin or manager
+            if (canManageBranches)
+              IconButton(
+                icon: const Icon(Ionicons.add_circle_outline),
+                tooltip: 'Add Branch',
+                onPressed: () {
+                  final auth =
+                      Provider.of<AppAuthProvider>(context, listen: false);
+                  final branchProv =
+                      Provider.of<BranchProvider>(context, listen: false);
+                  _showAddBranchDialog(context, auth, branchProv);
+                },
+              ),
+            IconButton(
+              icon: Icon(themeProvider.isDarkMode
+                  ? Ionicons.sunny_outline
+                  : Ionicons.moon_outline),
+              onPressed: () {
+                themeProvider.toggleTheme();
+              },
+              tooltip: 'Toggle Theme',
+            ),
+            StreamBuilder<int>(
+                stream: _notificationStream ?? Stream.value(0),
+                builder: (context, snapshot) {
+                  int unreadCount = snapshot.data ?? 0;
+                  return Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      IconButton(
+                        icon: const Icon(Ionicons.notifications_outline),
+                        onPressed: () {
+                          Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (context) =>
+                                      const NotificationScreen())).then((_) {
+                            setState(() {});
+                          });
+                        },
+                        tooltip: 'Notifications',
+                      ),
+                      if (unreadCount > 0)
+                        Positioned(
+                          right: 8,
+                          top: 8,
+                          child: Container(
+                            padding: const EdgeInsets.all(4),
+                            decoration: const BoxDecoration(
+                                color: Colors.red, shape: BoxShape.circle),
+                            constraints: const BoxConstraints(
+                                minWidth: 16, minHeight: 16),
+                            child: Text(unreadCount > 9 ? '9+' : '$unreadCount',
+                                style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.bold),
+                                textAlign: TextAlign.center),
+                          ),
+                        ),
+                    ],
+                  );
+                }),
+            const SizedBox(width: 8),
+          ],
+        ),
+        body: IndexedStack(index: _selectedIndex, children: _pages),
+        floatingActionButton: FloatingActionButton(
+          onPressed: () => _showAddMenu(context),
+          shape: const CircleBorder(),
+          elevation: 4.0,
+          backgroundColor: Theme.of(context).colorScheme.primary,
+          child: const Icon(Icons.add, color: Colors.white),
+        ),
+        floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
+        bottomNavigationBar: BottomAppBar(
+          shape: const CircularNotchedRectangle(),
+          notchMargin: 10.0,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4.0),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: <Widget>[
+                _buildNavItem(
+                    Ionicons.home_outline, Ionicons.home, 'Guudka', 0),
+                _buildNavItem(Ionicons.stats_chart_outline,
+                    Ionicons.stats_chart, 'Falanqayn', 1),
+                const SizedBox(width: 40),
+                _buildNavItem(
+                    Ionicons.people_outline, Ionicons.people, 'Daymaha', 2),
+                _buildNavItem(Ionicons.cash_outline, Ionicons.cash, 'IIbka', 3),
+              ],
+            ),
           ),
         ),
       ),
@@ -500,33 +677,74 @@ class _MainScreenState extends State<MainScreen> {
   void _showAddBranchDialog(
       BuildContext context, AppAuthProvider auth, BranchProvider branchProv) {
     TextEditingController c = TextEditingController();
+    bool isSaving = false; // 🔥 Track loading state
+
     showDialog(
         context: context,
-        builder: (ctx) => AlertDialog(
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16)),
-              title: const Text("New Branch"),
-              content: TextField(
-                  controller: c,
-                  decoration: const InputDecoration(
-                      hintText: "Branch Name",
-                      prefixIcon: Icon(Ionicons.business_outline))),
-              actions: [
-                TextButton(
-                    onPressed: () => Navigator.pop(ctx),
-                    child: const Text("Cancel")),
-                ElevatedButton(
-                    onPressed: () async {
-                      if (c.text.isEmpty) return;
-                      bool success = await branchProv.createNewBranch(
-                          context: ctx,
-                          storeId: auth.storeId ?? '',
-                          branchName: c.text,
-                          planId: auth.subscriptionPlanId ?? 'trial');
-                      if (success && ctx.mounted) Navigator.pop(ctx);
-                    },
-                    child: const Text("Save"))
-              ],
+        barrierDismissible: false, // Prevent clicking outside while saving
+        builder: (ctx) => StatefulBuilder(
+              // 🔥 StatefulBuilder allows UI updates inside dialogs
+              builder: (context, setStateDialog) {
+                return AlertDialog(
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16)),
+                  title: const Text("New Branch"),
+                  content: TextField(
+                      controller: c,
+                      enabled: !isSaving, // Lock text field while saving
+                      decoration: const InputDecoration(
+                          hintText: "Branch Name",
+                          prefixIcon: Icon(Ionicons.business_outline))),
+                  actions: [
+                    if (!isSaving) // Hide cancel button while saving
+                      TextButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          child: const Text("Cancel")),
+                    ElevatedButton(
+                        onPressed: isSaving
+                            ? null // Disable button while saving
+                            : () async {
+                                if (c.text.isEmpty) return;
+
+                                setStateDialog(
+                                    () => isSaving = true); // Start Loading UI
+
+                                bool success = await branchProv.createNewBranch(
+                                  context: ctx,
+                                  storeId: auth.storeId ?? '',
+                                  branchName: c.text,
+                                  planId: auth.subscription?.planId ?? 'trial',
+                                  role: auth.user?.role ?? 'user',
+                                  assignedBranchId:
+                                      auth.user?.assignedBranchId ?? 'all',
+                                );
+
+                                // 🔥 FIX: Removed tricky ctx.mounted check that was freezing the dialog
+                                if (success) {
+                                  Navigator.pop(
+                                      context); // Close using the main screen context
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content:
+                                          Text("Branch created successfully!"),
+                                      backgroundColor: Colors.green,
+                                    ),
+                                  );
+                                } else {
+                                  // If it fails, stop loading so they can try again
+                                  setStateDialog(() => isSaving = false);
+                                }
+                              },
+                        child: isSaving
+                            ? const SizedBox(
+                                height: 20,
+                                width: 20,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2, color: Colors.white))
+                            : const Text("Save"))
+                  ],
+                );
+              },
             ));
   }
 
@@ -598,7 +816,8 @@ class _CustomDrawerState extends State<CustomDrawer> {
       _drawerData = {
         'name': user.name ?? 'User',
         'subtitle': user.role?.capitalize() ?? 'Member',
-        'isAdmin': user.role == 'admin',
+        // 🔥 FIX: Allow both admins and managers to access the Edit Profile
+        'isAdmin': user.role == 'admin' || user.role == 'manager',
         'logoUrl': '', // Placeholder until cache/network loads
         'storeId': user.storeId,
         'email': user.email,
@@ -853,7 +1072,9 @@ class _CustomDrawerState extends State<CustomDrawer> {
             _buildDrawerItem(Ionicons.people_circle_outline, 'Team / Users',
                 () => _navigateToScreen(context, const TeamScreen())),
           Padding(
-            padding: const EdgeInsets.all(20.0),
+            // 🔥 FIX: Replaced .all(20.0) with custom padding to lift the button above the nav bar
+            padding: const EdgeInsets.only(
+                left: 20.0, right: 20.0, top: 20.0, bottom: 50.0),
             child: OutlinedButton.icon(
               onPressed: widget.onLogout,
               icon: Icon(Ionicons.log_out_outline,
@@ -893,7 +1114,8 @@ class EditProfileSheet extends StatefulWidget {
 
 class _EditProfileSheetState extends State<EditProfileSheet> {
   final _formKey = GlobalKey<FormState>();
-  bool _isLoading = true;
+  bool _isLoading =
+      false; // 🔥 FIX: Set to false so the form UI renders instantly
   bool _isSaving = false;
   String? _storeId;
 
@@ -903,6 +1125,9 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
   final _addressController = TextEditingController();
   final _businessTypeController = TextEditingController();
   final _emailController = TextEditingController();
+
+  List<Map<String, dynamic>> _businessTypes = []; // 🔥 Store types from nam5
+  String? _selectedBusinessTypeId; // 🔥 Track selected ID
 
   List<String> _selectedCurrencies = [];
   List<String> _availableCurrencies = [
@@ -922,15 +1147,74 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
     _initializeData();
   }
 
+  // 🔥 Fetch from nam5 (Safe Local Sorting)
+  Future<void> _fetchBusinessTypes() async {
+    try {
+      final snap = await FirebaseFirestore.instance.collection('nam5').get();
+      if (snap.docs.isNotEmpty && mounted) {
+        setState(() {
+          _businessTypes = snap.docs.map((doc) {
+            final data = doc.data() as Map<String, dynamic>;
+            data['id'] = data['id'] ?? doc.id; // Ensure ID exists
+            return data;
+          }).toList();
+
+          // Sort locally to avoid Firestore missing-field omissions
+          _businessTypes.sort((a, b) {
+            final nameMapA = a['name'] as Map<String, dynamic>?;
+            final nameMapB = b['name'] as Map<String, dynamic>?;
+            String nameA = nameMapA?['en'] ?? a['id'] ?? '';
+            String nameB = nameMapB?['en'] ?? b['id'] ?? '';
+            return nameA.compareTo(nameB);
+          });
+
+          _matchBusinessType(); // Try matching immediately after load
+        });
+      }
+    } catch (e) {
+      debugPrint('Error fetching nam5: $e');
+    }
+  }
+
+  // 🔥 Safely select the dropdown item based on existing text
+  void _matchBusinessType() {
+    if (_businessTypeController.text.isNotEmpty && _businessTypes.isNotEmpty) {
+      try {
+        final match = _businessTypes.firstWhere((t) {
+          final nameMap = t['name'] as Map<String, dynamic>?;
+          final nameEn = nameMap?['en'] ?? t['id'] ?? '';
+          return nameEn == _businessTypeController.text ||
+              t['id'] == _businessTypeController.text;
+        });
+        setState(() => _selectedBusinessTypeId = match['id']);
+      } catch (e) {
+        setState(() => _selectedBusinessTypeId = null);
+      }
+    }
+  }
+
   Future<void> _initializeData() async {
-    // 1. Fetch dynamic currencies from Firestore
+    _fetchBusinessTypes(); // 🔥 Start fetch immediately
+
+    // 1. 🔥 INSTANT LOAD: Populate text fields immediately from cache
+    if (widget.initialData != null && widget.initialData!['storeId'] != null) {
+      _populateFromInitialData();
+      // 🔥 CRITICAL FIX: Always force-fetch real currencies from DB so we don't overwrite them with defaults!
+      _fetchLiveCurrencies(widget.initialData!['storeId']);
+    } else {
+      _loadBusinessDataOptimized(); // Fills empty fields dynamically when ready
+    }
+
+    // 2. Fetch dynamic global currencies silently in the background
     try {
       final snap =
           await FirebaseFirestore.instance.collection('currencies').get();
       if (snap.docs.isNotEmpty) {
         final globalCurrencies = snap.docs
             .map((doc) =>
-                (doc.data()['code'] ?? doc.id).toString().toUpperCase())
+                ((doc.data() as Map<String, dynamic>)['code'] ?? doc.id)
+                    .toString()
+                    .toUpperCase())
             .toList();
         if (mounted) {
           setState(() {
@@ -942,12 +1226,30 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
     } catch (e) {
       debugPrint('Error fetching currencies: $e');
     }
+  }
 
-    // 2. Load the rest of the profile data
-    if (widget.initialData != null && widget.initialData!['storeId'] != null) {
-      _populateFromInitialData();
-    } else {
-      _loadBusinessDataOptimized();
+  // 🔥 NEW FUNCTION: Guarantees currencies are 100% accurate to the DB
+  Future<void> _fetchLiveCurrencies(String storeId) async {
+    try {
+      final setSnap = await FirebaseFirestore.instance
+          .collection('settings')
+          .where('storeId', isEqualTo: storeId)
+          .limit(1)
+          .get();
+      if (setSnap.docs.isNotEmpty) {
+        final data = setSnap.docs.first.data() as Map<String, dynamic>;
+        if (data['currencies'] != null) {
+          if (mounted) {
+            setState(() {
+              _selectedCurrencies = List<String>.from(data['currencies']);
+              _availableCurrencies =
+                  {..._availableCurrencies, ..._selectedCurrencies}.toList();
+            });
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('Error fetching live currencies: $e');
     }
   }
 
@@ -1001,6 +1303,7 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
     _storeId = data['storeId'];
     _businessNameController.text = data['name'] ?? '';
     _businessTypeController.text = data['subtitle'] ?? ''; // Category usually
+    _matchBusinessType(); // 🔥 Try match instantly
     _existingLogoUrl = data['logoUrl'];
     _phoneController.text = data['storePhone'] ?? data['phone'] ?? '';
     _addressController.text = data['storeAddress'] ?? '';
@@ -1087,7 +1390,7 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
   }
 
   Future<void> _loadBusinessDataOptimized() async {
-    setState(() => _isLoading = true);
+    // 🔥 FIX: Removed `_isLoading = true` so the form stays visible while data loads into it
     try {
       final user = FirebaseAuth.instance.currentUser;
       if (user == null) throw Exception("User not logged in");
@@ -1136,6 +1439,7 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
             '';
         _businessTypeController.text =
             storeData['category'] ?? storeData['businessType'] ?? '';
+        _matchBusinessType(); // 🔥 Try match after network load
         _emailController.text = storeData['email'] ?? '';
 
         if (settingsData != null && settingsData['currencies'] != null) {
@@ -1175,52 +1479,24 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
         finalLogoUrl = '';
       }
 
-      await FirebaseFirestore.instance
-          .collection('stores')
-          .doc(_storeId)
-          .update({
-        'name': _businessNameController.text.trim(),
+      // 🔥 Get the English name for the UI fallback
+      String typeName = _businessTypeController.text.trim();
+      if (_selectedBusinessTypeId != null && _businessTypes.isNotEmpty) {
+        try {
+          typeName = _businessTypes.firstWhere(
+              (t) => t['id'] == _selectedBusinessTypeId)['name']['en'];
+        } catch (e) {/* fallback to controller text */}
+      }
+
+      final apiService = Provider.of<ApiService>(context, listen: false);
+      await apiService.updateSettings({
         'storeName': _businessNameController.text.trim(),
-        'phone': _phoneController.text.trim(),
         'storePhone': _phoneController.text.trim(),
-        'address': _addressController.text.trim(),
         'storeAddress': _addressController.text.trim(),
-        'category': _businessTypeController.text.trim(),
-        'businessType': _businessTypeController.text.trim(),
-        'email': _emailController.text.trim(),
+        'storeType': _selectedBusinessTypeId ?? typeName,
         'currencies': _selectedCurrencies,
-        'updatedAt': FieldValue.serverTimestamp(),
+        if (finalLogoUrl != null) 'logoUrl': finalLogoUrl,
       });
-
-      final settingsQuery = await FirebaseFirestore.instance
-          .collection('settings')
-          .where('storeId', isEqualTo: _storeId)
-          .limit(1)
-          .get();
-
-      Map<String, dynamic> settingsUpdate = {
-        'updatedAt': FieldValue.serverTimestamp(),
-        'currencies': _selectedCurrencies,
-        'storeName': _businessNameController.text.trim(),
-        'name': _businessNameController.text.trim(),
-        'storePhone': _phoneController.text.trim(),
-        'storeAddress': _addressController.text.trim(),
-      };
-
-      if (finalLogoUrl != null) {
-        settingsUpdate['logoUrl'] = finalLogoUrl;
-      }
-
-      if (settingsQuery.docs.isNotEmpty) {
-        await settingsQuery.docs.first.reference.update(settingsUpdate);
-      } else {
-        settingsUpdate['storeId'] = _storeId;
-        settingsUpdate['invoiceTemplate'] = 'default';
-        if (finalLogoUrl != null) settingsUpdate['logoUrl'] = finalLogoUrl;
-        await FirebaseFirestore.instance
-            .collection('settings')
-            .add(settingsUpdate);
-      }
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -1366,17 +1642,50 @@ class _EditProfileSheetState extends State<EditProfileSheet> {
                                       : null,
                                 ),
                                 const SizedBox(height: 16),
-                                TextFormField(
-                                  controller: _businessTypeController,
+                                DropdownButtonFormField<String>(
+                                  value: _selectedBusinessTypeId,
                                   decoration: InputDecoration(
                                       labelText: 'Company Category/Type',
-                                      hintText: 'e.g., Retail, Service',
                                       prefixIcon: const Icon(
                                           Ionicons.briefcase_outline),
                                       border: OutlineInputBorder(
                                           borderRadius:
                                               BorderRadius.circular(12))),
-                                  validator: (v) => v!.isEmpty
+                                  // 🔥 2. INLINE LOADER: Tells the user the list is fetching instead of looking broken/empty!
+                                  hint: _businessTypes.isEmpty
+                                      ? const Text("Loading categories...")
+                                      : const Text("Select Category"),
+                                  // Disable the dropdown completely until the types finish loading
+                                  items: _businessTypes.isEmpty
+                                      ? null
+                                      : _businessTypes.map((type) {
+                                          final nameMap = type['name']
+                                              as Map<String, dynamic>?;
+                                          final nameEn = nameMap?['en'] ??
+                                              type['id'] ??
+                                              'Unknown Category';
+
+                                          return DropdownMenuItem<String>(
+                                            value: type['id'].toString(),
+                                            child: Text(nameEn,
+                                                style: GoogleFonts.poppins(
+                                                    fontSize: 14)),
+                                          );
+                                        }).toList(),
+                                  onChanged: (val) {
+                                    setState(() {
+                                      _selectedBusinessTypeId = val;
+                                      if (val != null) {
+                                        final match = _businessTypes
+                                            .firstWhere((t) => t['id'] == val);
+                                        final nameMap = match['name']
+                                            as Map<String, dynamic>?;
+                                        _businessTypeController.text =
+                                            nameMap?['en'] ?? match['id'] ?? '';
+                                      }
+                                    });
+                                  },
+                                  validator: (v) => v == null
                                       ? 'Business Type is required'
                                       : null,
                                 ),

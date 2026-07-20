@@ -83,17 +83,9 @@ Future<void> main() async {
     options: DefaultFirebaseOptions.currentPlatform,
   );
 
-  // 🛡️ Zombie Session Killer
-  try {
-    final user = FirebaseAuth.instance.currentUser;
-    if (user != null) {
-      await user.reload();
-      print("✅ Session Verified: ${user.uid}");
-    }
-  } catch (e) {
-    print("🧟 Zombie Session Detected! Killing... Error: $e");
-    await FirebaseAuth.instance.signOut();
-  }
+  // 🚀 OPTIMISTIC BOOT: Removed the blocking user.reload() check here.
+  // The app now boots instantly. Security verification is handled silently
+  // in the background by AppAuthProvider.
 
   FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
 

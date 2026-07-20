@@ -153,6 +153,8 @@ class LineItem {
       pricePerUnit: (json['pricePerUnit'] as num?)?.toDouble() ?? 0.0,
       discount:
           (json['discount'] as num?)?.toDouble() ?? 0.0, // <--- ADDED THIS
+      // 🔥 CRITICAL FIX: THE APP WILL NOW ACTUALLY READ THE COST FROM THE DATABASE!
+      costPrice: (json['costPrice'] as num?)?.toDouble() ?? 0.0,
     );
   }
 
@@ -353,25 +355,28 @@ class Invoice {
   }
 }
 
-class Branch {
+// 🔥 SCHEMA ALIGNMENT: Aliased to match Next.js 'warehouses' terminology
+typedef Branch = Warehouse;
+
+class Warehouse {
   final String id;
   final String storeId;
   final String name;
   final String? address;
 
-  Branch({
+  Warehouse({
     required this.id,
     required this.storeId,
     required this.name,
     this.address,
   });
 
-  factory Branch.fromFirestore(DocumentSnapshot doc) {
+  factory Warehouse.fromFirestore(DocumentSnapshot doc) {
     Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
-    return Branch(
+    return Warehouse(
       id: doc.id,
       storeId: data['storeId'] ?? '',
-      name: data['name'] ?? 'Main Branch',
+      name: data['name'] ?? 'Main Location',
       address: data['address'],
     );
   }

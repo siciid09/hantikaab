@@ -48,6 +48,7 @@ class Customer {
 class SaleTransaction {
   String? saleId;
   String storeId;
+  String? warehouseId; // 🔥 ADDED: Root warehouse assignment
   String currency;
   Timestamp createdAt;
   List<LineItemWrapper> items;
@@ -67,6 +68,7 @@ class SaleTransaction {
   SaleTransaction({
     this.saleId,
     required this.storeId,
+    this.warehouseId, // 🔥 ADDED
     this.currency = 'USD',
     required this.createdAt,
     required this.items,
@@ -87,6 +89,8 @@ class SaleTransaction {
   Map<String, dynamic> toMapForApi() {
     return {
       'storeId': storeId,
+      'branchId':
+          warehouseId, // 🔥 PAYLOAD PARITY: Web backend expects 'branchId' for the sale's location
       'invoiceCurrency': currency,
       'createdAt': createdAt.toDate().toIso8601String(),
 
@@ -117,8 +121,9 @@ class LineItemWrapper {
   final double discount;
   final Map<String, String>? selectedVariants;
   final bool isManualPrice;
-  final String? warehouseName; // <--- ADDED
-  final double? costPrice; // <--- ADDED
+  final String? warehouseName;
+  final String? warehouseId; // 🔥 ADDED: Required for exact stock deduction
+  final double? costPrice;
 
   LineItemWrapper({
     required this.productId,
@@ -128,8 +133,9 @@ class LineItemWrapper {
     this.discount = 0.0,
     this.selectedVariants,
     this.isManualPrice = false,
-    this.warehouseName, // <--- ADDED
-    this.costPrice, // <--- ADDED
+    this.warehouseName,
+    this.warehouseId, // 🔥 ADDED
+    this.costPrice,
   });
 
   Map<String, dynamic> toMap() {
@@ -141,8 +147,10 @@ class LineItemWrapper {
       'discount': discount,
       'selectedVariants': selectedVariants ?? {},
       'manualPrice': isManualPrice,
-      'warehouseName': warehouseName, // Sends to API
-      'costPrice': costPrice, // Sends to API
+      'warehouseName': warehouseName,
+      'warehouseId':
+          warehouseId, // 🔥 PAYLOAD PARITY: Sends exactly where to deduct stock
+      'costPrice': costPrice,
     };
   }
 }

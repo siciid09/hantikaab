@@ -11,7 +11,12 @@ import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
-
+import 'dart:convert';
+import 'package:hantikaab/app/services/api_service.dart';
+import 'package:image_cropper/image_cropper.dart';
+import 'package:hantikaab/app/screens/models/appmodel.dart';
+import 'package:hantikaab/app/providers/brach.dart'; // 🔥 ADDED: For Branch Dropdown
+import 'package:shared_preferences/shared_preferences.dart';
 // --- FIREBASE IMPORTS ---
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -21,7 +26,8 @@ import 'package:hantikaab/app/auth/authprovider.dart';
 import 'package:hantikaab/app/screens/settings.dart';
 import 'package:hantikaab/app/widgets/reusablewidgets.dart';
 import 'package:hantikaab/app/services/api_service.dart';
-import 'package:hantikaab/app/pages/edit/editpro.dart';
+import 'package:image_cropper/image_cropper.dart';
+import 'package:hantikaab/app/screens/models/appmodel.dart'; // Ensure Product model is imported if needed
 
 // --- QR & PRINTING IMPORTS ---
 import 'package:pdf/pdf.dart';
@@ -99,19 +105,29 @@ class _AddProductScreenState extends State<AddProductScreen> {
   final _formKey = GlobalKey<FormState>();
   bool _isSaving = false;
   bool _isInitialized = false;
-  bool _isLoadingSettings = true;
+  bool _isLoadingSettings = false; // 🔥 UI loads instantly
   Map<String, dynamic>? _savedProductData;
 
   // --- Controllers ---
   final _nameController = TextEditingController();
   final _quantityController = TextEditingController();
   final _descriptionController = TextEditingController();
-  final _categoryController = TextEditingController();
+  final _categoryController =
+      TextEditingController(); // Store Internal Category
   final _warehouseController = TextEditingController();
   final _expiryDateController = TextEditingController();
 
-  // Tracks selected warehouse ID (hidden field)
+  // Tracks selected warehouse ID
   String? _selectedWarehouseId;
+
+  // --- MARKETPLACE FIELDS ---
+  Map<String, List<String>> _marketplaceCategories = {};
+  String? _selectedMarketCategory;
+  String? _selectedSubcategory;
+  String _selectedCondition = 'new';
+
+  // 🔥 NEW: Tab Toggle
+  bool _isPublic = true; // true = Tus Macaamiisha, false = Qarso
 
   // --- Dynamic Fields Lists ---
   List<_PriceField> _priceFields = [];
@@ -124,7 +140,8 @@ class _AddProductScreenState extends State<AddProductScreen> {
 
   // --- Media & Settings ---
   File? _productImage;
-  StoreSettings _storeSettings = StoreSettings();
+  StoreSettings _storeSettings =
+      StoreSettings(currencies: ['USD']); // 🔥 Safe default
 
   // ===========================================================================
   // 🔄 INITIALIZATION & LIFECYCLE
@@ -137,15 +154,13 @@ class _AddProductScreenState extends State<AddProductScreen> {
       final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
       _storeId = authProvider.storeId ?? '';
 
-      // Initialize Services
       _apiService = Provider.of<ApiService>(context, listen: false);
 
-      // Initialize Futures for Dropdowns
       _categoriesFuture = _apiService.getCategories();
       _warehousesFuture = _getWarehousesFromFirestore();
 
-      // Load Store Settings (Currencies)
       _loadSettings();
+      _loadMarketplaceCategories();
       _isInitialized = true;
     }
   }
@@ -166,17 +181,105 @@ class _AddProductScreenState extends State<AddProductScreen> {
     }
   }
 
+  Future<void> _loadMarketplaceCategories() async {
+    final prefs = await SharedPreferences.getInstance();
+    const cacheKey = 'market_categories_cache';
+    const cacheTimeKey = 'market_categories_time';
+
+    final cachedData = prefs.getString(cacheKey);
+    final cacheTime = prefs.getInt(cacheTimeKey) ?? 0;
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    if (cachedData != null && (now - cacheTime) < 172800000) {
+      _parseCategoriesMap(jsonDecode(cachedData));
+      return;
+    }
+
+    try {
+      final snap = await FirebaseFirestore.instance.collection('cate').get();
+      List<dynamic> allCategories = [];
+
+      for (var doc in snap.docs) {
+        final data = doc.data();
+        if (data.containsKey('categories')) {
+          allCategories.addAll(data['categories']);
+        } else {
+          allCategories.add(data);
+        }
+      }
+
+      if (allCategories.isNotEmpty) {
+        await prefs.setString(cacheKey, jsonEncode(allCategories));
+        await prefs.setInt(cacheTimeKey, now);
+        _parseCategoriesMap(allCategories);
+      }
+    } catch (e) {
+      if (cachedData != null) _parseCategoriesMap(jsonDecode(cachedData));
+    }
+  }
+
+  void _parseCategoriesMap(List<dynamic> rawList) {
+    Map<String, List<String>> newMap = {};
+
+    // 1. Get Main Categories
+    for (var cat in rawList) {
+      if (cat['level'] == 0 || cat['parentId'] == null) {
+        String mainName = cat['name']?['en'] ?? cat['id'] ?? 'Unknown';
+        newMap[mainName] = [];
+      }
+    }
+
+    // 2. Map Subcategories to Parents
+    for (var cat in rawList) {
+      if (cat['level'] == 1 && cat['parentId'] != null) {
+        String childName = cat['name']?['en'] ?? cat['id'] ?? 'Unknown';
+        var parentDoc = rawList.firstWhere((p) => p['id'] == cat['parentId'],
+            orElse: () => null);
+        if (parentDoc != null) {
+          String parentName =
+              parentDoc['name']?['en'] ?? parentDoc['id'] ?? 'Unknown';
+          if (newMap.containsKey(parentName)) {
+            newMap[parentName]!.add(childName);
+          }
+        }
+      }
+    }
+
+    if (mounted && newMap.isNotEmpty) {
+      setState(() {
+        _marketplaceCategories.clear();
+        _marketplaceCategories.addAll(newMap);
+      });
+    }
+  }
+
+  // 🔥 FIX: Now fetching from "prolocations" for exact Web match
   Future<List<Map<String, String>>> _getWarehousesFromFirestore() async {
     try {
+      debugPrint("🔍 [WAREHOUSE DEBUG] Fetching for storeId: '$_storeId'");
+
       final snapshot = await FirebaseFirestore.instance
-          .collection('warehouses')
+          .collection('prolocations')
           .where('storeId', isEqualTo: _storeId)
           .get();
 
-      return snapshot.docs
-          .map((doc) => {'id': doc.id, 'name': doc['name'] as String})
-          .toList();
-    } catch (e) {
+      debugPrint(
+          "✅ [WAREHOUSE DEBUG] Found ${snapshot.docs.length} warehouses!");
+
+      return snapshot.docs.map((doc) {
+        final data = doc.data();
+        return {
+          'id': doc.id,
+          // Safely grab the name, or provide a fallback if it's missing
+          'name': data.containsKey('name')
+              ? data['name'].toString()
+              : 'Bakhaar Aan Magac Lahayn'
+        };
+      }).toList();
+    } catch (e, stacktrace) {
+      // THIS PRINTS THE EXACT ERROR IN YOUR TERMINAL
+      debugPrint("❌ [WAREHOUSE ERROR] Fetch failed: $e");
+      debugPrint("Stacktrace: $stacktrace");
       return [];
     }
   }
@@ -248,25 +351,13 @@ class _AddProductScreenState extends State<AddProductScreen> {
     }
   }
 
-  // ===========================================================================
-  // 📸 IMAGE HANDLING
-  // ===========================================================================
-
   Future<void> _pickImage() async {
-    try {
-      final pickedFile = await ImagePicker().pickImage(
-        source: ImageSource.gallery,
-        imageQuality: 60, // Optimize for performance
-        maxWidth: 800,
-      );
-      if (pickedFile != null) {
-        setState(() => _productImage = File(pickedFile.path));
-      }
-    } catch (e) {
-      debugPrint("Image Pick Error: $e");
+    final pickedFile = await ImagePicker().pickImage(
+        source: ImageSource.gallery, imageQuality: 60, maxWidth: 800);
+    if (pickedFile != null) {
+      setState(() => _productImage = File(pickedFile.path));
     }
   }
-
   // ===========================================================================
   // 💾 SAVE LOGIC (API & Firebase)
   // ===========================================================================
@@ -274,28 +365,90 @@ class _AddProductScreenState extends State<AddProductScreen> {
   Future<void> _saveProduct() async {
     final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
 
-    // 1. Subscription Check
     if (!authProvider.canAddProduct()) {
       ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text("Upgrade Plan to add more products.")));
       return;
     }
 
-    // 2. Form Validation
     if (!_formKey.currentState!.validate()) return;
 
-    if (_categoryController.text.isEmpty || _warehouseController.text.isEmpty) {
+    if (_categoryController.text.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text(
-              "Fadlan buuxi Qaybta (Category) iyo Bakhaarka (Warehouse).")));
+        content: Text("Fadlan Qaybta Bakhaarka (Internal Category) waa qasab."),
+        backgroundColor: Colors.red,
+      ));
       return;
+    }
+
+    if (_warehouseController.text.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Fadlan dooro Bakhaarka (Warehouse).")));
+      return;
+    }
+
+    final branchProv = Provider.of<BranchProvider>(context, listen: false);
+    if (!branchProv.isTransactable) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text("Please select a specific branch, not 'All Branches'."),
+          backgroundColor: Colors.red));
+      return;
+    }
+
+    if (_isPublic) {
+      if (_productImage == null) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text("Sawirka waa qasab marka macaamiisha la tusayo."),
+          backgroundColor: Colors.red,
+        ));
+        return;
+      }
+      if (_selectedMarketCategory == null || _selectedSubcategory == null) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content:
+              Text("Fadlan dooro Qaybta iyo Qaybta Hoose ee Marketplace-ka."),
+          backgroundColor: Colors.red,
+        ));
+        return;
+      }
+    }
+
+    bool hasMissingCost =
+        _priceFields.any((f) => f.costController.text.trim().isEmpty);
+    if (hasMissingCost) {
+      bool confirm = await showDialog(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: Row(children: [
+                Icon(Ionicons.warning, color: Colors.orange),
+                SizedBox(width: 8),
+                Text("Digtooni!")
+              ]),
+              content: Text(
+                  "Qiimaha Gadashada (Cost Price) ma aadan gelin.\n\nMa hubtaa inaad sidaan ku kaydiso?",
+                  style: GoogleFonts.poppins(fontSize: 14)),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(ctx, false),
+                    child: Text("Maya",
+                        style: GoogleFonts.poppins(color: Colors.red))),
+                ElevatedButton(
+                    style:
+                        ElevatedButton.styleFrom(backgroundColor: Colors.green),
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: Text("Haa, Kaydi",
+                        style: GoogleFonts.poppins(color: Colors.white))),
+              ],
+            ),
+          ) ??
+          false;
+      if (!confirm) return;
     }
 
     setState(() => _isSaving = true);
     String? imageUrl;
 
     try {
-      // 3. Image Upload
       if (_productImage != null && _storeId.isNotEmpty) {
         try {
           final ref = FirebaseStorage.instance
@@ -309,17 +462,17 @@ class _AddProductScreenState extends State<AddProductScreen> {
         }
       }
 
-      // 4. Consolidate Prices
       final Map<String, double> salePrices = {};
       final Map<String, double> costPrices = {};
       for (var f in _priceFields) {
-        final s = double.tryParse(f.saleController.text);
-        final c = double.tryParse(f.costController.text);
+        final s = double.tryParse(
+            f.saleController.text.replaceAll(RegExp(r'[^0-9.]'), ''));
+        final c = double.tryParse(
+            f.costController.text.replaceAll(RegExp(r'[^0-9.]'), ''));
         if (s != null) salePrices[f.currency] = s;
         if (c != null) costPrices[f.currency] = c;
       }
 
-      // 5. Consolidate Variants
       List<Map<String, dynamic>> options = [];
       for (var v in _variantFields) {
         final map = v.toMap();
@@ -328,9 +481,15 @@ class _AddProductScreenState extends State<AddProductScreen> {
         }
       }
 
-      // 6. Construct Data Payload
+      // 🔥 LEDGER ISOLATION: Get active branch ID
+      final activeBranchId = Provider.of<BranchProvider>(context, listen: false)
+              .currentBranch
+              ?.id ??
+          'all';
+
       final productData = {
         'type': 'product',
+        'branchId': activeBranchId, // 🔥 SAVES TO ACTIVE BRANCH
         'name': _nameController.text.trim(),
         'quantity': int.tryParse(_quantityController.text) ?? 0,
         'salePrices': salePrices,
@@ -339,19 +498,26 @@ class _AddProductScreenState extends State<AddProductScreen> {
         'description': _descriptionController.text.isEmpty
             ? null
             : _descriptionController.text,
-        'category': _categoryController.text.trim(),
+        // 🔥 MARKETPLACE INJECTIONS
+        'category': _isPublic
+            ? (_selectedMarketCategory ?? _categoryController.text.trim())
+            : _categoryController.text.trim(),
+        'subcategory': _isPublic ? _selectedSubcategory : null,
+        'customCategory':
+            _categoryController.text.trim(), // Stores Internal Category
+        'condition': _selectedCondition,
+        'isMarketplaceItem': _isPublic,
+        // -------------------------
         'warehouseName': _warehouseController.text.trim(),
-        'warehouseId': _selectedWarehouseId, // Uses selected ID if available
+        'warehouseId': _selectedWarehouseId,
         'imageUrl': imageUrl,
         'expiryDate': _expiryDateController.text.isNotEmpty
             ? _expiryDateController.text
             : null,
       };
 
-      // 7. Send to API
       final newProduct = await _apiService.addProduct(productData);
 
-      // 8. Handle Success
       if (widget.returnAfterSave) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -361,7 +527,6 @@ class _AddProductScreenState extends State<AddProductScreen> {
         return;
       }
 
-      // Switch to Success View
       setState(() {
         _savedProductData = newProduct;
       });
@@ -380,9 +545,8 @@ class _AddProductScreenState extends State<AddProductScreen> {
   Future<void> _generateAndSaveQRCode(
       String productId, String productName) async {
     try {
-      final qrData = productId; // Encodes Product ID
+      final qrData = productId;
 
-      // Create PDF Document
       final pdf = pw.Document();
       pdf.addPage(
         pw.Page(
@@ -412,13 +576,11 @@ class _AddProductScreenState extends State<AddProductScreen> {
         ),
       );
 
-      // Render to Image Bytes
       await for (final page
           in Printing.raster(await pdf.save(), pages: [0], dpi: 200)) {
         final imageBytes = await page.toPng();
         String savedPath = "";
 
-        // Android Save Logic
         if (Platform.isAndroid) {
           try {
             var status = await Permission.storage.status;
@@ -433,7 +595,6 @@ class _AddProductScreenState extends State<AddProductScreen> {
           } catch (e) {/* fallback */}
         }
 
-        // General Fallback
         if (savedPath.isEmpty) {
           final dir = await getApplicationDocumentsDirectory();
           final safeName = productName.replaceAll(RegExp(r'[^\w\s]+'), '');
@@ -498,6 +659,9 @@ class _AddProductScreenState extends State<AddProductScreen> {
       _warehouseController.clear();
       _expiryDateController.clear();
       _selectedWarehouseId = null;
+      _selectedMarketCategory = null;
+      _selectedSubcategory = null;
+      _selectedCondition = 'new';
       _productImage = null;
       for (var f in _priceFields) f.dispose();
       for (var f in _variantFields) f.dispose();
@@ -520,14 +684,13 @@ class _AddProductScreenState extends State<AddProductScreen> {
             ? 'Ku Dar Alaab Cusub'
             : 'Alaabta Waa la Kaydiyey'),
       ),
-      body: _isLoadingSettings
-          ? _buildSkeletonLoading()
-          : SingleChildScrollView(
-              padding: const EdgeInsets.all(16.0),
-              child: _savedProductData == null
-                  ? _buildProductForm()
-                  : _buildSummaryView(),
-            ),
+      body: SingleChildScrollView(
+        // 🔥 Removed loading blocker
+        padding: const EdgeInsets.all(16.0),
+        child: _savedProductData == null
+            ? _buildProductForm()
+            : _buildSummaryView(),
+      ),
     );
   }
 
@@ -537,15 +700,92 @@ class _AddProductScreenState extends State<AddProductScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // 1. Image Section
+          // 🔥 1. TWO-TAB VISIBILITY TOGGLE
+          Container(
+            margin: const EdgeInsets.only(bottom: 24),
+            decoration: BoxDecoration(
+                color: Colors.grey.shade200,
+                borderRadius: BorderRadius.circular(12)),
+            child: Row(
+              children: [
+                Expanded(
+                  child: GestureDetector(
+                    onTap: () => setState(() => _isPublic = true),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      decoration: BoxDecoration(
+                        color: _isPublic
+                            ? Theme.of(context).primaryColor
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(Ionicons.globe_outline,
+                              size: 18,
+                              color: _isPublic
+                                  ? Colors.white
+                                  : Colors.grey.shade600),
+                          const SizedBox(width: 8),
+                          Text("Tus Macaamiisha",
+                              style: GoogleFonts.poppins(
+                                  color: _isPublic
+                                      ? Colors.white
+                                      : Colors.grey.shade600,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: GestureDetector(
+                    onTap: () => setState(() => _isPublic = false),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      decoration: BoxDecoration(
+                        color: !_isPublic
+                            ? Colors.grey.shade800
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(Ionicons.lock_closed_outline,
+                              size: 18,
+                              color: !_isPublic
+                                  ? Colors.white
+                                  : Colors.grey.shade600),
+                          const SizedBox(width: 8),
+                          Text("Qarso (Maamul)",
+                              style: GoogleFonts.poppins(
+                                  color: !_isPublic
+                                      ? Colors.white
+                                      : Colors.grey.shade600,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // 2. Image Section
           SectionCard(
-            title: "Sawirka Alaabta",
+            title:
+                "Sawirka Alaabta ${_isPublic ? '(Waa Qasab)' : '(Ikhtiyaari)'}",
             child: _productImage == null
                 ? _buildModernImageUploader()
                 : _buildImagePreview(),
           ),
 
-          // 2. Details Section
+          // 3. Details Section
           SectionCard(
             title: "Faahfaahinta Alaabta",
             child: Column(
@@ -566,19 +806,96 @@ class _AddProductScreenState extends State<AddProductScreen> {
             ),
           ),
 
-          // 3. Category & Warehouse Section (USING OPTIMIZED WIDGETS)
+          // 4. SMART Category & Warehouse Section
           SectionCard(
-            title: "Qaybta & Bakhaarka",
+            title: _isPublic
+                ? "Qaybaha (Marketplace & Store)"
+                : "Qaybta Bakhaarka (Store Category)",
             child: Column(
               children: [
+                // 🔥 ALWAYS VISIBLE: Internal Store Category
                 _buildCategoryInput(),
                 const SizedBox(height: 12),
+
+                if (_isPublic) ...[
+                  // Category Dropdown
+                  DropdownButtonFormField<String>(
+                    value: _selectedMarketCategory,
+                    decoration: InputDecoration(
+                      labelText: 'Qaybta Guud (Marketplace Category)',
+                      prefixIcon: const Icon(Ionicons.grid_outline),
+                      border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12)),
+                    ),
+                    items: _marketplaceCategories.keys
+                        .map((c) =>
+                            DropdownMenuItem<String>(value: c, child: Text(c)))
+                        .toList(),
+                    onChanged: (val) {
+                      setState(() {
+                        _selectedMarketCategory = val;
+                        _selectedSubcategory = null;
+                      });
+                    },
+                    validator: (v) => v == null ? 'Fadlan dooro qaybta' : null,
+                  ),
+                  const SizedBox(height: 12),
+
+                  // Subcategory Dropdown (Type-Safe Fix)
+                  DropdownButtonFormField<String>(
+                    value: _selectedSubcategory,
+                    decoration: InputDecoration(
+                      labelText: 'Qaybta Hoose (Subcategory)',
+                      prefixIcon: const Icon(Ionicons.list_outline),
+                      border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12)),
+                    ),
+                    items: (_marketplaceCategories[_selectedMarketCategory] ??
+                            <String>[])
+                        .map((c) =>
+                            DropdownMenuItem<String>(value: c, child: Text(c)))
+                        .toList(),
+                    onChanged: (val) =>
+                        setState(() => _selectedSubcategory = val),
+                    validator: (v) =>
+                        v == null ? 'Fadlan dooro qaybta hoose' : null,
+                  ),
+                  const SizedBox(height: 12),
+                ],
+
+                // Condition Dropdown
+                DropdownButtonFormField<String>(
+                  value: _selectedCondition,
+                  decoration: InputDecoration(
+                    labelText: 'Xaaladda (Condition)',
+                    prefixIcon: const Icon(Ionicons.star_outline),
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12)),
+                  ),
+                  items: const [
+                    DropdownMenuItem<String>(
+                        value: 'new', child: Text('Cusub (New)')),
+                    DropdownMenuItem<String>(
+                        value: 'used_like_new',
+                        child: Text('Sida Cusub (Used - Like New)')),
+                    DropdownMenuItem<String>(
+                        value: 'used_good',
+                        child: Text('Wanaagsan (Used - Good)')),
+                    DropdownMenuItem<String>(
+                        value: 'used_fair', child: Text('Caadi (Used - Fair)')),
+                  ],
+                  onChanged: (val) =>
+                      setState(() => _selectedCondition = val ?? 'new'),
+                ),
+                const SizedBox(height: 12),
+
+                // Warehouse Input
                 _buildWarehouseInput(),
               ],
             ),
           ),
 
-          // 4. Expiry Section
+          // 5. Expiry Section
           SectionCard(
             title: "Taariikhda Dhicitaanka (Expiry)",
             child: Column(
@@ -595,7 +912,7 @@ class _AddProductScreenState extends State<AddProductScreen> {
             ),
           ),
 
-          // 5. Variants Section
+          // 6. Variants Section
           SectionCard(
             title: "Dheeraad (e.g Midab, Nooc)",
             child: Column(
@@ -634,7 +951,7 @@ class _AddProductScreenState extends State<AddProductScreen> {
             ),
           ),
 
-          // 6. Prices Section
+          // 7. Prices Section
           SectionCard(
             title: "Kaydka & Qiimaha",
             child: Column(
@@ -670,7 +987,7 @@ class _AddProductScreenState extends State<AddProductScreen> {
           ),
           const SizedBox(height: 24),
 
-          // 7. Save Button
+          // 8. Save Button
           PrimaryButton(
             text: "KAYDI (SAVE)",
             icon: Ionicons.save_outline,
@@ -689,13 +1006,11 @@ class _AddProductScreenState extends State<AddProductScreen> {
 
   Widget _buildCategoryInput() {
     return _OptimizedAutocomplete(
-      label: "Qaybta (Category)",
+      label: "Qaybta Bakhaarka (Internal Category) *",
       icon: Ionicons.pricetag_outline,
       controller: _categoryController,
       optionsFuture: _categoriesFuture,
-      onSelected: (val) {
-        // Handle specific selection logic if needed
-      },
+      onSelected: (val) {},
     );
   }
 
@@ -703,16 +1018,14 @@ class _AddProductScreenState extends State<AddProductScreen> {
     return FutureBuilder<List<Map<String, String>>>(
         future: _warehousesFuture,
         builder: (ctx, snap) {
-          // Prepare list of names for Autocomplete
           final options = (snap.data ?? []).map((e) => e['name']!).toList();
 
           return _OptimizedAutocomplete(
-            label: "Bakhaarka (Warehouse)",
+            label: "Bakhaarka (Warehouse) *",
             icon: Ionicons.business_outline,
             controller: _warehouseController,
             optionsList: options,
             onSelected: (name) {
-              // Find ID matching the selected name
               final selected = snap.data!.firstWhere(
                   (element) => element['name'] == name,
                   orElse: () => {'id': '', 'name': ''});
@@ -857,28 +1170,40 @@ class _AddProductScreenState extends State<AddProductScreen> {
   Widget _buildModernImageUploader() {
     return InkWell(
       onTap: _pickImage,
+      borderRadius: BorderRadius.circular(16),
       child: Container(
-        height: 140,
+        height: 180,
         width: double.infinity,
         decoration: BoxDecoration(
-          color: Colors.grey[50],
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Colors.grey[300]!, width: 1.5),
+          color: Colors.blue.shade50.withOpacity(0.5),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: Colors.blue.shade200, width: 2),
         ),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             Container(
-              padding: const EdgeInsets.all(12),
-              decoration:
-                  BoxDecoration(color: Colors.blue[50], shape: BoxShape.circle),
-              child: const Icon(Ionicons.cloud_upload,
-                  color: Colors.blue, size: 28),
+              padding: const EdgeInsets.all(16),
+              decoration: const BoxDecoration(
+                  color: Colors.white,
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                        color: Colors.black12,
+                        blurRadius: 8,
+                        offset: Offset(0, 2))
+                  ]),
+              child: const Icon(Ionicons.image_outline,
+                  color: Colors.blue, size: 36),
             ),
-            const SizedBox(height: 8),
-            Text("Tap to upload image",
-                style:
-                    GoogleFonts.poppins(color: Colors.grey[600], fontSize: 12)),
+            const SizedBox(height: 12),
+            Text("Upload Product Image",
+                style: GoogleFonts.poppins(
+                    fontWeight: FontWeight.w600, color: Colors.blue.shade800)),
+            const SizedBox(height: 4),
+            Text("Auto-crops to 800x1200 for web consistency",
+                style: GoogleFonts.poppins(
+                    color: Colors.blue.shade600, fontSize: 11)),
           ],
         ),
       ),
@@ -886,29 +1211,38 @@ class _AddProductScreenState extends State<AddProductScreen> {
   }
 
   Widget _buildImagePreview() {
-    return Stack(children: [
-      Container(
-        height: 180,
-        width: double.infinity,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
-          image: DecorationImage(
-              image: FileImage(_productImage!), fit: BoxFit.cover),
-        ),
-      ),
-      Positioned(
-          top: 8,
-          right: 8,
-          child: InkWell(
-            onTap: () => setState(() => _productImage = null),
-            child: Container(
-              padding: const EdgeInsets.all(6),
-              decoration: const BoxDecoration(
-                  color: Colors.white, shape: BoxShape.circle),
-              child: const Icon(Icons.close, color: Colors.red, size: 20),
+    return Center(
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Container(
+            height: 240,
+            width: 160,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              boxShadow: const [
+                BoxShadow(
+                    color: Colors.black12, blurRadius: 10, offset: Offset(0, 5))
+              ],
+              image: DecorationImage(
+                  image: FileImage(_productImage!), fit: BoxFit.cover),
             ),
-          ))
-    ]);
+          ),
+          Positioned(
+              top: -10,
+              right: -10,
+              child: InkWell(
+                onTap: () => setState(() => _productImage = null),
+                child: Container(
+                  padding: const EdgeInsets.all(6),
+                  decoration: const BoxDecoration(
+                      color: Colors.red, shape: BoxShape.circle),
+                  child: const Icon(Icons.close, color: Colors.white, size: 18),
+                ),
+              ))
+        ],
+      ),
+    );
   }
 
   Widget _buildSkeletonLoading() {
@@ -965,7 +1299,7 @@ class _AddProductScreenState extends State<AddProductScreen> {
 }
 
 // =============================================================================
-// ⚡ OPTIMIZED AUTOCOMPLETE (THE FIX)
+// ⚡ OPTIMIZED AUTOCOMPLETE
 // =============================================================================
 
 class _OptimizedAutocomplete extends StatelessWidget {
@@ -987,13 +1321,11 @@ class _OptimizedAutocomplete extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 1. Resolve Data (Future or List)
     return FutureBuilder<List<String>>(
       future: optionsFuture != null
           ? optionsFuture
           : Future.value(optionsList ?? []),
       builder: (context, snapshot) {
-        // If loading, show spinner in icon place
         if (snapshot.connectionState == ConnectionState.waiting &&
             optionsFuture != null) {
           return TextField(
@@ -1016,7 +1348,6 @@ class _OptimizedAutocomplete extends StatelessWidget {
 
         final options = snapshot.data ?? [];
 
-        // 2. Build Autocomplete with Dropdown Capability
         return LayoutBuilder(builder: (context, constraints) {
           return Autocomplete<String>(
             optionsBuilder: (TextEditingValue textEditingValue) {
@@ -1034,7 +1365,6 @@ class _OptimizedAutocomplete extends StatelessWidget {
             },
             fieldViewBuilder:
                 (context, textEditingController, focusNode, onFieldSubmitted) {
-              // Sync external controller if needed
               if (controller.text.isNotEmpty &&
                   textEditingController.text.isEmpty) {
                 textEditingController.text = controller.text;
@@ -1046,7 +1376,6 @@ class _OptimizedAutocomplete extends StatelessWidget {
                 decoration: InputDecoration(
                   labelText: label,
                   prefixIcon: Icon(icon, color: Colors.grey),
-                  // 🔥 THE FIX: Populated PopupMenuButton in Suffix
                   suffixIcon: PopupMenuButton<String>(
                     icon: const Icon(Icons.arrow_drop_down),
                     onSelected: (String value) {
@@ -1074,8 +1403,7 @@ class _OptimizedAutocomplete extends StatelessWidget {
                   border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(12)),
                 ),
-                onChanged: (val) =>
-                    controller.text = val, // Allow manual typing
+                onChanged: (val) => controller.text = val,
               );
             },
           );

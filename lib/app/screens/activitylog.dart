@@ -118,10 +118,10 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
   }
 
   /// Refreshes the activity log based on current filters.
+  /// Refreshes the activity log based on current filters.
   Future<void> _fetchActivities() async {
     setState(() {
       _errorMessage = null;
-      // Fetch logs using ApiService and pass the filters
       _logsFuture = _apiService.getActivityLogs(
         userId: _selectedUser?.id,
         startDate: _dateFilter?.start,

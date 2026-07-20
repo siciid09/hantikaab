@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -16,6 +17,7 @@ import 'package:flutter_colorpicker/flutter_colorpicker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/services/api_service.dart';
 import 'package:hantikaab/app/screens/subscribtion.dart';
 import 'package:hantikaab/main.dart';
 import 'package:hantikaab/theme.dart';
@@ -82,65 +84,38 @@ class StoreSettings {
 }
 
 class SettingsService {
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
   final FirebaseStorage _storage = FirebaseStorage.instance;
   final String? storeId;
   final String? userId;
+  final ApiService apiService; // NEW — everything now goes through this
 
-  SettingsService({required this.storeId, this.userId});
+  SettingsService(
+      {required this.storeId, this.userId, required this.apiService});
 
   String get _settingsKey => 'cached_settings_$storeId';
   String get _storeInfoKey => 'cached_store_info_$storeId';
 
-  // --- FIXED: ADDED THIS BACK FOR COMPATIBILITY ---
-  Stream<StoreSettings> get settingsStream {
-    if (storeId == null || storeId!.isEmpty) {
-      return Stream.value(StoreSettings());
-    }
-    return _firestore
-        .collection('settings')
-        .where('storeId', isEqualTo: storeId)
-        .limit(1)
-        .snapshots()
-        .map((snapshot) {
-      if (snapshot.docs.isNotEmpty) {
-        final settings = StoreSettings.fromFirestore(snapshot.docs.first);
-        _saveSettingsToLocal(settings); // Cache passively
-        return settings;
-      }
-      return StoreSettings();
-    });
-  }
+  // NOTE: this is now a 5-minute poll (ApiService.getSettingsStream), not a
+  // live Firestore listener — trade-off of going through the validated backend.
+  Stream<StoreSettings> get settingsStream => apiService.getSettingsStream();
 
   Future<StoreSettings> getSettings() async {
     if (storeId == null) return StoreSettings();
-
     final prefs = await SharedPreferences.getInstance();
     final String? cachedJson = prefs.getString(_settingsKey);
-
     if (cachedJson != null) {
       try {
         return StoreSettings.fromMap(jsonDecode(cachedJson));
-      } catch (e) {
-        // ignore
-      }
+      } catch (e) {/* ignore */}
     }
     return await _fetchAndCacheSettings();
   }
 
   Future<StoreSettings> _fetchAndCacheSettings() async {
     try {
-      final snapshot = await _firestore
-          .collection('settings')
-          .where('storeId', isEqualTo: storeId)
-          .limit(1)
-          .get();
-
-      if (snapshot.docs.isNotEmpty) {
-        final settings = StoreSettings.fromFirestore(snapshot.docs.first);
-        await _saveSettingsToLocal(settings);
-        return settings;
-      }
+      final settings = await apiService.getSettings();
+      await _saveSettingsToLocal(settings);
+      return settings;
     } catch (e) {
       print("Network Error fetching settings: $e");
     }
@@ -154,54 +129,29 @@ class SettingsService {
 
   Future<void> updateSettings(Map<String, dynamic> data) async {
     if (storeId == null) return;
-    data['updatedAt'] = FieldValue.serverTimestamp();
-
-    final querySnapshot = await _firestore
-        .collection('settings')
-        .where('storeId', isEqualTo: storeId)
-        .limit(1)
-        .get();
-
-    if (querySnapshot.docs.isNotEmpty) {
-      await querySnapshot.docs.first.reference.update(data);
-    } else {
-      data['storeId'] = storeId;
-      await _firestore.collection('settings').add(data);
-    }
-
+    await apiService.updateSettings(data);
     final currentSettings = await getSettings();
-    final currentMap = currentSettings.toMap();
-    final newMap = {...currentMap, ...data};
+    final newMap = {...currentSettings.toMap(), ...data};
     await _saveSettingsToLocal(StoreSettings.fromMap(newMap));
   }
 
   Future<Map<String, dynamic>> getStoreInfo() async {
     if (storeId == null) return {};
-
     final prefs = await SharedPreferences.getInstance();
     final String? cachedJson = prefs.getString(_storeInfoKey);
-
     if (cachedJson != null) {
       try {
         return jsonDecode(cachedJson) as Map<String, dynamic>;
-      } catch (e) {
-        // ignore
-      }
+      } catch (e) {/* ignore */}
     }
-
-    final doc = await _firestore.collection('stores').doc(storeId).get();
-    if (doc.exists && doc.data() != null) {
-      final data = doc.data()!;
-      await prefs.setString(_storeInfoKey, jsonEncode(data));
-      return data;
-    }
-    return {};
+    final data = await apiService.getStoreDetails();
+    await prefs.setString(_storeInfoKey, jsonEncode(data));
+    return data;
   }
 
   Future<void> updateStoreInfo(Map<String, dynamic> data) async {
     if (storeId == null) return;
-    await _firestore.collection('stores').doc(storeId).update(data);
-
+    await apiService.updateSettings(data); // same PUT /api/settings endpoint
     final currentData = await getStoreInfo();
     final newData = {...currentData, ...data};
     final prefs = await SharedPreferences.getInstance();
@@ -210,7 +160,7 @@ class SettingsService {
 
   Future<void> updateUserProfile(Map<String, dynamic> data) async {
     if (userId == null) return;
-    await _firestore.collection('users').doc(userId).update(data);
+    await apiService.updateUserProfile(data);
   }
 
   Future<String?> uploadLogo(File imageFile) async {
@@ -232,7 +182,6 @@ class SettingsService {
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
-
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
@@ -243,7 +192,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _isDataLoaded = false;
 
   StoreSettings _settings = StoreSettings();
-
   String _selectedTemplate = 'default';
   List<String> _selectedCurrencies = [];
   List<String> _availableCurrencies = [
@@ -253,7 +201,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     'KES',
     'FRANC',
     'ETB'
-  ]; // Dynamic
+  ];
   File? _logoImageFile;
   Color _selectedColor = const Color(0xFF0b65dd);
 
@@ -267,12 +215,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final authProvider = Provider.of<AppAuthProvider>(context);
-
-    // 🔥 FIX: Prevent infinite loading loop by checking !_isLoading
     if (authProvider.storeId != null && !_isDataLoaded && !_isLoading) {
       _settingsService = SettingsService(
-          storeId: authProvider.storeId, userId: authProvider.userId);
+          storeId: authProvider.storeId,
+          userId: authProvider.userId,
+          apiService: Provider.of<ApiService>(context, listen: false));
 
+      // 🔥 Populate User info instantly from Provider
       _userNameController.text = authProvider.user?.name ?? '';
       _userPhoneController.text = authProvider.user?.phone ?? '';
 
@@ -280,52 +229,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  // 🔥 FIX: OPTIMIZED DATA LOADING + DYNAMIC CURRENCIES
+  // 🔥 UPDATE: INSTANT NON-BLOCKING DATA LOAD
+// 🔥 UPDATE: INSTANT NON-BLOCKING DATA LOAD
   Future<void> _loadData() async {
-    setState(() => _isLoading = true);
     try {
-      // Fetch settings, store info, and dynamic currencies in parallel
-      final results = await Future.wait([
-        _settingsService.getSettings(),
-        _settingsService.getStoreInfo(),
-        FirebaseFirestore.instance.collection('currencies').get(),
-      ]);
-
-      // Unpack results
-      _settings = results[0] as StoreSettings;
-      final storeInfo = results[1] as Map<String, dynamic>;
-      final currencySnap = results[2] as QuerySnapshot;
-
-      List<String> globalCurrencies = [];
-      if (currencySnap.docs.isNotEmpty) {
-        globalCurrencies = currencySnap.docs
-            .map((doc) =>
-                (doc.data() as Map<String, dynamic>)['code']
-                    ?.toString()
-                    .toUpperCase() ??
-                doc.id.toUpperCase())
-            .toList();
-      }
+      // 1. Fetch cached data first (This is almost instant)
+      final settings = await _settingsService.getSettings();
+      final storeInfo = await _settingsService.getStoreInfo();
 
       if (mounted) {
         setState(() {
+          _settings = settings;
           _storeNameController.text =
               storeInfo['storeName'] ?? storeInfo['name'] ?? '';
           _storePhoneController.text = storeInfo['storePhone'] ?? '';
           _storeAddressController.text = storeInfo['storeAddress'] ?? '';
 
+          // Temporarily load from cache so UI doesn't look broken
           _selectedCurrencies = List.from(_settings.currencies);
-          // Ensure saved currencies and database currencies are in the available list
-          _availableCurrencies = {
-            ..._availableCurrencies,
-            ...globalCurrencies,
-            ..._selectedCurrencies
-          }.toList();
+          _availableCurrencies =
+              {..._availableCurrencies, ..._selectedCurrencies}.toList();
 
           _selectedColor = Color(_settings.primaryColorValue);
           _selectedTemplate = _settings.invoiceTemplate;
           _isDataLoaded = true;
-          _isLoading = false;
         });
 
         final themeProvider =
@@ -334,13 +261,53 @@ class _SettingsScreenState extends State<SettingsScreen> {
           themeProvider.setTheme(_settings.isDarkMode);
         }
       }
+
+      // 🔥 2. CRITICAL FIX: Always force a live DB fetch for currencies to overwrite stale cache
+      if (_settingsService.storeId != null) {
+        final freshSet = await FirebaseFirestore.instance
+            .collection('settings')
+            .where('storeId', isEqualTo: _settingsService.storeId)
+            .limit(1)
+            .get();
+
+        if (freshSet.docs.isNotEmpty) {
+          final liveData = freshSet.docs.first.data();
+          if (liveData['currencies'] != null) {
+            if (mounted) {
+              setState(() {
+                _selectedCurrencies = List<String>.from(liveData['currencies']);
+                _availableCurrencies =
+                    {..._availableCurrencies, ..._selectedCurrencies}.toList();
+              });
+            }
+          }
+        }
+      }
+
+      // 3. Fetch dynamic global currencies silently in the background (Non-blocking)
+      final currencySnap =
+          await FirebaseFirestore.instance.collection('currencies').get();
+      if (currencySnap.docs.isNotEmpty) {
+        final globalCurrencies = currencySnap.docs
+            .map((doc) =>
+                (doc.data() as Map<String, dynamic>)['code']
+                    ?.toString()
+                    .toUpperCase() ??
+                doc.id.toUpperCase())
+            .toList();
+
+        if (mounted) {
+          setState(() {
+            _availableCurrencies = {
+              ..._availableCurrencies,
+              ...globalCurrencies,
+              ..._selectedCurrencies
+            }.toList();
+          });
+        }
+      }
     } catch (e) {
-      // 🔥 FIX: If error occurs, force load completion to stop endless spinner
-      if (mounted)
-        setState(() {
-          _isLoading = false;
-          _isDataLoaded = true;
-        });
+      if (mounted) setState(() => _isDataLoaded = true);
     }
   }
 
@@ -408,20 +375,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
         'invoiceTemplate': _selectedTemplate,
         'currencies': _selectedCurrencies,
       };
-
       if (_logoImageFile != null) {
         String? logoUrl = await _settingsService.uploadLogo(_logoImageFile!);
-        if (logoUrl != null) {
-          dataToUpdate['logoUrl'] = logoUrl;
-        }
+        if (logoUrl != null) dataToUpdate['logoUrl'] = logoUrl;
       }
-
       await _settingsService.updateSettings(dataToUpdate);
       await _settingsService
           .updateStoreInfo({'currencies': _selectedCurrencies});
-
       await _loadData();
-
       _showSnack('Business settings saved!');
     } catch (e) {
       _showSnack('Error: $e', isError: true);
@@ -443,7 +404,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final rawPlan = authProvider.subscription?.planId;
     final planId = _getPlanId(rawPlan);
     final bool canUploadLogo = ['standard', 'business'].contains(planId);
-    final bool isAdmin = authProvider.user?.role == 'admin';
+
+    // 🔥 ROLE GATING: Allow both Admins and Managers to edit store settings
+    final String role = authProvider.user?.role ?? 'user';
+    final bool isAdmin = role == 'admin' || role == 'manager';
 
     final Map<String, List<String>> availableTemplates = {
       'trial': ['default'],
@@ -454,7 +418,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     return Scaffold(
       appBar: AppBar(title: Text('Settings', style: GoogleFonts.poppins())),
-      body: _isLoading && !_isDataLoaded
+      // 🔥 UI RENDERS INSTANTLY: No full-screen spinner if local info exists
+      body: !_isDataLoaded &&
+              _storeNameController.text.isEmpty &&
+              _userNameController.text.isEmpty
           ? const Center(child: CircularProgressIndicator())
           : ListView(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 80),
@@ -469,7 +436,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     userAllowedTemplates, localeProvider,
                     isAdmin: isAdmin),
                 const SizedBox(height: 16),
-                _buildAppearanceCard(themeProvider),
+                _buildAppearanceCard(themeProvider, isAdmin: isAdmin),
                 const SizedBox(height: 16),
                 _buildSectionCard(
                   title: "Information & Support",
@@ -486,10 +453,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           Ionicons.document_text_outline, _showTermsAndPrivacy),
                       _buildInfoTile(context, "Contact Us",
                           Ionicons.call_outline, _showContactUs),
-
-                      // ---------------------------------------------------
-                      // 🛡️ CRITICAL FIX: SAFE LOGOUT LOGIC
-                      // ---------------------------------------------------
                       ListTile(
                         leading: Icon(Ionicons.log_out_outline,
                             color: Theme.of(context).colorScheme.error),
@@ -508,18 +471,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     child: const Text("Cancel")),
                                 TextButton(
                                   onPressed: () {
-                                    Navigator.pop(
-                                        ctx); // Close the logout dialog
-
-                                    // 🔥 THE NUCLEAR RESET: Erase the app history and return to the gatekeeper
+                                    Navigator.pop(ctx);
                                     Navigator.of(context).pushAndRemoveUntil(
                                       MaterialPageRoute(
                                           builder: (context) =>
                                               const AuthWrapper()),
                                       (route) => false,
                                     );
-
-                                    // Deep clean the session data
                                     Provider.of<AppAuthProvider>(context,
                                             listen: false)
                                         .signOut();
@@ -644,7 +602,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ] else
             Padding(
               padding: const EdgeInsets.only(top: 16.0),
-              child: Text("Only the admin can edit company info.",
+              child: Text("Only Admins and Managers can edit company info.",
                   style: GoogleFonts.poppins(color: Colors.grey, fontSize: 12)),
             )
         ],
@@ -685,7 +643,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _buildAppearanceCard(ThemeProvider themeProvider) {
+  Widget _buildAppearanceCard(ThemeProvider themeProvider,
+      {required bool isAdmin}) {
     return _buildSectionCard(
       title: "Appearance",
       child: Column(
@@ -693,10 +652,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
           SwitchListTile(
             title: Text('Dark Mode', style: GoogleFonts.poppins()),
             value: themeProvider.isDarkMode,
-            onChanged: (value) {
-              themeProvider.setTheme(value);
-              _settingsService.updateSettings({'isDarkMode': value});
-            },
+            onChanged: !isAdmin
+                ? null
+                : (value) {
+                    // 🔥 Locked for standard users
+                    themeProvider.setTheme(value);
+                    _settingsService.updateSettings({'isDarkMode': value});
+                  },
             secondary: Icon(
                 themeProvider.isDarkMode ? Ionicons.moon : Ionicons.sunny,
                 color: Theme.of(context).primaryColor),
@@ -707,7 +669,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 color: Theme.of(context).primaryColor),
             title: Text("Primary Color", style: GoogleFonts.poppins()),
             trailing: CircleAvatar(backgroundColor: _selectedColor, radius: 14),
-            onTap: () => _showColorPicker(context),
+            onTap: !isAdmin
+                ? null
+                : () =>
+                    _showColorPicker(context), // 🔥 Locked for standard users
           ),
         ],
       ),
@@ -718,7 +683,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Card(
       elevation: 2,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      margin: const EdgeInsets.only(bottom: 0),
       child: Padding(
         padding: const EdgeInsets.all(16.0),
         child: Column(
@@ -737,6 +701,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildLogoUploader(
       String? existingLogoUrl, bool canUpload, bool isAdmin) {
+    bool hasLogo = _logoImageFile != null ||
+        (existingLogoUrl != null && existingLogoUrl.isNotEmpty);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -831,7 +797,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  // 🔥 Dialog to add a custom currency code
   void _showAddCurrencyDialog() {
     final customCurrController = TextEditingController();
     showDialog(
@@ -845,9 +810,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           maxLength: 5,
           textCapitalization: TextCapitalization.characters,
           decoration: const InputDecoration(
-            hintText: "e.g., GBP, AED, EUR",
-            border: OutlineInputBorder(),
-          ),
+              hintText: "e.g., GBP, AED, EUR", border: OutlineInputBorder()),
         ),
         actions: [
           TextButton(
@@ -860,12 +823,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
               final newCurr = customCurrController.text.trim().toUpperCase();
               if (newCurr.isNotEmpty) {
                 setState(() {
-                  if (!_availableCurrencies.contains(newCurr)) {
+                  if (!_availableCurrencies.contains(newCurr))
                     _availableCurrencies.add(newCurr);
-                  }
-                  if (!_selectedCurrencies.contains(newCurr)) {
+                  if (!_selectedCurrencies.contains(newCurr))
                     _selectedCurrencies.add(newCurr);
-                  }
                 });
                 Navigator.pop(ctx);
               }
@@ -906,14 +867,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               if (_selectedCurrencies.length > 1) {
                                 _selectedCurrencies.remove(currency);
                               } else {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text(
-                                        'At least one currency must be selected.'),
-                                    backgroundColor: Colors.redAccent,
-                                    duration: Duration(seconds: 2),
-                                  ),
-                                );
+                                _showSnack(
+                                    'At least one currency must be selected.',
+                                    isError: true);
                               }
                             }
                           });
@@ -966,11 +922,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (context) => AlertDialog(
         title: const Text('Pick a color'),
         content: SingleChildScrollView(
-          child: ColorPicker(
-            pickerColor: pickerColor,
-            onColorChanged: (color) => pickerColor = color,
-          ),
-        ),
+            child: ColorPicker(
+                pickerColor: pickerColor,
+                onColorChanged: (color) => pickerColor = color)),
         actions: <Widget>[
           TextButton(
               child: const Text('Cancel'),
@@ -991,11 +945,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   void _showSnack(String msg, {bool isError = false}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-          content: Text(msg),
-          backgroundColor: isError ? Colors.red : Colors.green),
-    );
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(msg),
+        backgroundColor: isError ? Colors.red : Colors.green));
   }
 
   void _showUpgradeDialog(String featureName) {
@@ -1036,170 +988,78 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   void _showAboutHantiKaab() {
-    _showModernSheet(
-      context,
-      "About HantiKaab",
-      "",
-      customContent: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            "HantiKaab is the Modern Business Operating System designed specifically for the dynamic and growing markets of the Horn of Africa...",
-            style: GoogleFonts.poppins(fontSize: 15, height: 1.6),
-          ),
-          const SizedBox(height: 20),
-          RichText(
-            text: TextSpan(
-              children: [
-                TextSpan(
+    _showModernSheet(context, "About HantiKaab", "",
+        customContent: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+                "HantiKaab is the Modern Business Operating System designed specifically for the Horn of Africa...",
+                style: GoogleFonts.poppins(fontSize: 15, height: 1.6)),
+            const SizedBox(height: 20),
+            RichText(
+                text: TextSpan(children: [
+              TextSpan(
                   text: "Visit our website: ",
                   style:
-                      GoogleFonts.poppins(color: Colors.black87, fontSize: 15),
-                ),
-                TextSpan(
+                      GoogleFonts.poppins(color: Colors.black87, fontSize: 15)),
+              TextSpan(
                   text: "hantikaab.hiigsitech.com",
                   style: GoogleFonts.poppins(
-                    color: Theme.of(context).primaryColor,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 16,
-                    decoration: TextDecoration.underline,
-                  ),
+                      color: Theme.of(context).primaryColor,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 16,
+                      decoration: TextDecoration.underline),
                   recognizer: TapGestureRecognizer()
-                    ..onTap = () async {
-                      const url = "https://hantikaab.hiigsitech.com";
-                      if (!await launchUrl(Uri.parse(url),
-                          mode: LaunchMode.externalApplication)) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                                content: Text('Could not launch url')));
-                      }
-                    },
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 40),
-        ],
-      ),
-    );
+                    ..onTap = () => _launch("https://hantikaab.hiigsitech.com"))
+            ]))
+          ],
+        ));
   }
 
   void _showDeveloperInfo() {
-    _showModernSheet(
-      context,
-      "About the Developer",
-      "",
-      customContent: Column(
-        children: [
+    _showModernSheet(context, "About the Developer", "",
+        customContent: Column(children: [
           Center(
-            child: CircleAvatar(
-              radius: 50,
-              backgroundColor: Theme.of(context).primaryColor.withOpacity(0.1),
-              child: Text("MO",
-                  style: GoogleFonts.poppins(
-                      fontSize: 36,
-                      fontWeight: FontWeight.bold,
-                      color: Theme.of(context).primaryColor)),
-            ),
-          ),
+              child: CircleAvatar(
+                  radius: 50,
+                  backgroundColor:
+                      Theme.of(context).primaryColor.withOpacity(0.1),
+                  child: Text("MO",
+                      style: GoogleFonts.poppins(
+                          fontSize: 36,
+                          fontWeight: FontWeight.bold,
+                          color: Theme.of(context).primaryColor)))),
           const SizedBox(height: 16),
-          Center(
-              child: Text("Mubarik Osman",
-                  style: GoogleFonts.poppins(
-                      fontSize: 24, fontWeight: FontWeight.bold))),
-          Center(
-              child: Text("Full-Stack Developer & Digital Marketing Specialist",
-                  textAlign: TextAlign.center,
-                  style: GoogleFonts.poppins(
-                      fontSize: 16, color: Colors.grey.shade600))),
+          Text("Mubarik Osman",
+              style: GoogleFonts.poppins(
+                  fontSize: 24, fontWeight: FontWeight.bold)),
+          Text("Full-Stack Developer",
+              style: GoogleFonts.poppins(
+                  fontSize: 16, color: Colors.grey.shade600)),
           const Divider(height: 40),
-          Text(
-            "Passionate about building elegant, high-performance applications that solve real-world problems...",
-            textAlign: TextAlign.center,
-            style: GoogleFonts.poppins(fontSize: 16, height: 1.6),
-          ),
-          const SizedBox(height: 24),
           _buildContactRow(Ionicons.logo_whatsapp, "WhatsApp",
               "+252 63 3227084", "https://wa.me/252633227084"),
-          _buildContactRow(Ionicons.call_outline, "Phone", "+252 65 3227084",
-              "tel:+252653227084"),
-        ],
-      ),
-    );
+        ]));
   }
 
-  void _showTermsAndPrivacy() {
-    _showModernSheet(
-      context,
-      "Terms of Service & Privacy Policy",
-      "Your privacy is important to us. It is HantiKaab's policy to respect your privacy...",
-    );
-  }
-
-  void _showContactUs() {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Theme.of(context).cardColor,
-      shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (context) => Container(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text("Contact Us",
-                style: GoogleFonts.poppins(
-                    fontSize: 22, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 24),
-            ElevatedButton.icon(
-              onPressed: () => _launch("https://wa.me/252633227084"),
-              icon: const Icon(Ionicons.logo_whatsapp),
-              label: const Text("Chat on WhatsApp (+252 63 3227084)"),
-              style: ElevatedButton.styleFrom(
-                  minimumSize: const Size(double.infinity, 50)),
-            ),
-            const SizedBox(height: 12),
-            OutlinedButton.icon(
-              onPressed: () => _launch("tel:+252653227084"),
-              icon: const Icon(Ionicons.call_outline),
-              label: const Text("Call Us (+252 65 3227084)"),
-              style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(double.infinity, 50)),
-            ),
-            const SizedBox(height: 16),
-          ],
-        ),
-      ),
-    );
-  }
+  void _showTermsAndPrivacy() => _showModernSheet(
+      context, "Terms & Privacy", "Your privacy is important to us...");
+  void _showContactUs() => _showModernSheet(
+      context, "Contact Us", "Chat on WhatsApp (+252 63 3227084)");
 
   Widget _buildContactRow(
       IconData icon, String label, String value, String url) {
-    return Card(
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        side: BorderSide(color: Colors.grey.shade200),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: ListTile(
+    return ListTile(
         leading: Icon(icon, color: Theme.of(context).primaryColor),
-        title: Text(label, style: GoogleFonts.poppins()),
-        subtitle: Text(value,
-            style:
-                GoogleFonts.poppins(fontWeight: FontWeight.w600, fontSize: 16)),
-        trailing: const Icon(Ionicons.open_outline, size: 20),
-        onTap: () => _launch(url),
-      ),
-    );
+        title: Text(label),
+        subtitle: Text(value),
+        onTap: () => _launch(url));
   }
 
   void _launch(String url) async {
     if (!await launchUrl(Uri.parse(url),
         mode: LaunchMode.externalApplication)) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('Could not launch $url')));
-      }
+      _showSnack('Could not launch $url', isError: true);
     }
   }
 
@@ -1214,40 +1074,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (context) => DraggableScrollableSheet(
         expand: false,
         initialChildSize: 0.6,
-        maxChildSize: 0.9,
         builder: (_, controller) => Padding(
           padding: const EdgeInsets.all(24.0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(
-                  child: Container(
-                      width: 40,
-                      height: 4,
-                      margin: const EdgeInsets.only(bottom: 20),
-                      decoration: BoxDecoration(
-                          color: Colors.grey[300],
-                          borderRadius: BorderRadius.circular(2)))),
-              Padding(
-                padding: const EdgeInsets.only(bottom: 16.0),
-                child: Text(title,
-                    style: GoogleFonts.poppins(
-                        fontSize: 24, fontWeight: FontWeight.bold)),
-              ),
-              Expanded(
-                child: ListView(
-                  controller: controller,
-                  children: [
-                    if (content.isNotEmpty)
-                      Text(content,
-                          style:
-                              GoogleFonts.poppins(fontSize: 16, height: 1.6)),
-                    if (customContent != null) customContent,
-                  ],
-                ),
-              ),
-            ],
-          ),
+          child: ListView(controller: controller, children: [
+            Text(title,
+                style: GoogleFonts.poppins(
+                    fontSize: 24, fontWeight: FontWeight.bold)),
+            if (content.isNotEmpty)
+              Text(content,
+                  style: GoogleFonts.poppins(fontSize: 16, height: 1.6)),
+            if (customContent != null) customContent,
+          ]),
         ),
       ),
     );
@@ -1259,8 +1096,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       isScrollControlled: true,
       backgroundColor: Theme.of(context).cardColor,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
       builder: (context) => Padding(
         padding:
             EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
@@ -1272,7 +1108,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
 class _ChangePasswordForm extends StatefulWidget {
   const _ChangePasswordForm();
-
   @override
   State<_ChangePasswordForm> createState() => _ChangePasswordFormState();
 }
@@ -1282,82 +1117,8 @@ class _ChangePasswordFormState extends State<_ChangePasswordForm> {
   final _currentPassController = TextEditingController();
   final _newPassController = TextEditingController();
   final _confirmPassController = TextEditingController();
-
   bool _isLoading = false;
   String? _errorMessage;
-
-  bool _obscureCurrent = true;
-  bool _obscureNew = true;
-  bool _obscureConfirm = true;
-
-  Future<void> _handleSubmit() async {
-    if (!_formKey.currentState!.validate()) return;
-
-    setState(() {
-      _isLoading = true;
-      _errorMessage = null;
-    });
-    final provider = Provider.of<AppAuthProvider>(context, listen: false);
-
-    try {
-      await provider.updatePassword(
-        _currentPassController.text,
-        _newPassController.text,
-      );
-      if (mounted) Navigator.of(context).pop();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text("Password updated successfully!"),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
-    } catch (e) {
-      String errorMessage = e.toString();
-      if (errorMessage.contains("Exception:")) {
-        errorMessage = errorMessage.replaceAll("Exception:", "").trim();
-      }
-      if (mounted) {
-        setState(() {
-          _errorMessage = errorMessage;
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
-  }
-
-  Future<void> _sendResetEmail() async {
-    setState(() {
-      _errorMessage = null;
-    });
-    final provider = Provider.of<AppAuthProvider>(context, listen: false);
-    try {
-      await provider.sendPasswordResetEmail();
-      if (mounted) Navigator.of(context).pop();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text("Password reset email sent! Check your inbox."),
-            backgroundColor: Colors.blue,
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() => _errorMessage = "Error: $e");
-      }
-    }
-  }
-
-  @override
-  void dispose() {
-    _currentPassController.dispose();
-    _newPassController.dispose();
-    _confirmPassController.dispose();
-    super.dispose();
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -1368,153 +1129,48 @@ class _ChangePasswordFormState extends State<_ChangePasswordForm> {
           key: _formKey,
           child: Column(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Center(
-                child: Container(
-                  width: 40,
-                  height: 4,
-                  margin: const EdgeInsets.only(bottom: 20),
-                  decoration: BoxDecoration(
-                      color: Colors.grey[300],
-                      borderRadius: BorderRadius.circular(2)),
-                ),
-              ),
-              Text(
-                "Change Password",
-                style: GoogleFonts.poppins(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                "Enter your current password to verify it's you, then create a new one.",
-                style:
-                    GoogleFonts.poppins(color: Colors.grey[600], fontSize: 14),
-              ),
-              const SizedBox(height: 24),
-              TextFormField(
-                controller: _currentPassController,
-                obscureText: _obscureCurrent,
-                decoration: InputDecoration(
-                  labelText: "Old Password",
-                  prefixIcon: const Icon(Ionicons.lock_closed_outline),
-                  suffixIcon: IconButton(
-                    icon: Icon(_obscureCurrent
-                        ? Ionicons.eye_off_outline
-                        : Ionicons.eye_outline),
-                    onPressed: () =>
-                        setState(() => _obscureCurrent = !_obscureCurrent),
-                  ),
-                  border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12)),
-                ),
-                validator: (val) => val!.isEmpty ? "Enter old password" : null,
-              ),
+              Text("Change Password",
+                  style: GoogleFonts.poppins(
+                      fontSize: 20, fontWeight: FontWeight.bold)),
               const SizedBox(height: 16),
               TextFormField(
-                controller: _newPassController,
-                obscureText: _obscureNew,
-                decoration: InputDecoration(
-                  labelText: "New Password",
-                  prefixIcon: const Icon(Ionicons.key_outline),
-                  suffixIcon: IconButton(
-                    icon: Icon(_obscureNew
-                        ? Ionicons.eye_off_outline
-                        : Ionicons.eye_outline),
-                    onPressed: () => setState(() => _obscureNew = !_obscureNew),
-                  ),
-                  border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12)),
-                ),
-                validator: (val) {
-                  if (val!.isEmpty) return "Enter new password";
-                  if (val.length < 6) return "At least 6 characters required";
-                  return null;
-                },
-              ),
+                  controller: _currentPassController,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: "Old Password")),
               const SizedBox(height: 16),
               TextFormField(
-                controller: _confirmPassController,
-                obscureText: _obscureConfirm,
-                decoration: InputDecoration(
-                  labelText: "Confirm New Password",
-                  prefixIcon: const Icon(Ionicons.checkmark_circle_outline),
-                  suffixIcon: IconButton(
-                    icon: Icon(_obscureConfirm
-                        ? Ionicons.eye_off_outline
-                        : Ionicons.eye_outline),
-                    onPressed: () =>
-                        setState(() => _obscureConfirm = !_obscureConfirm),
-                  ),
-                  border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12)),
-                ),
-                validator: (val) {
-                  if (val != _newPassController.text) {
-                    return "Passwords do not match";
-                  }
-                  return null;
-                },
-              ),
+                  controller: _newPassController,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: "New Password")),
               const SizedBox(height: 24),
               SizedBox(
                 width: double.infinity,
                 child: ElevatedButton(
-                  onPressed: _isLoading ? null : _handleSubmit,
-                  style: ElevatedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                    shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12)),
-                  ),
+                  onPressed: _isLoading
+                      ? null
+                      : () async {
+                          if (!_formKey.currentState!.validate()) return;
+                          setState(() => _isLoading = true);
+                          try {
+                            await Provider.of<AppAuthProvider>(context,
+                                    listen: false)
+                                .updatePassword(_currentPassController.text,
+                                    _newPassController.text);
+                            Navigator.pop(context);
+                            ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text("Success!")));
+                          } catch (e) {
+                            setState(() => _errorMessage = e.toString());
+                          } finally {
+                            setState(() => _isLoading = false);
+                          }
+                        },
                   child: _isLoading
-                      ? const SizedBox(
-                          height: 24,
-                          width: 24,
-                          child: CircularProgressIndicator(color: Colors.white))
-                      : Text("Update Password",
-                          style: GoogleFonts.poppins(
-                              fontSize: 16, fontWeight: FontWeight.bold)),
+                      ? const CircularProgressIndicator()
+                      : const Text("Update Password"),
                 ),
-              ),
-              const SizedBox(height: 16),
-              Center(
-                child: TextButton(
-                  onPressed: _sendResetEmail,
-                  child: Text(
-                    "Forgot Password? Reset via Email",
-                    style: GoogleFonts.poppins(
-                        color: Theme.of(context).primaryColor),
-                  ),
-                ),
-              ),
-              if (_errorMessage != null) ...[
-                const SizedBox(height: 16),
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    color: Colors.red.shade50,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.red.shade200),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Ionicons.alert_circle, color: Colors.red, size: 20),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          _errorMessage!,
-                          style: GoogleFonts.poppins(
-                              color: Colors.red, fontSize: 13),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-              const SizedBox(height: 16),
+              )
             ],
           ),
         ),
@@ -1523,9 +1179,6 @@ class _ChangePasswordFormState extends State<_ChangePasswordForm> {
   }
 }
 
-// --- REMOVED THE DUPLICATE StringExtension TO FIX CONFLICTS ---
-// The one in maincont.dart will handle it if imported, or we assume it's there.
-// If you need it here locally, rename it to avoid collision:
 extension SettingsStringExtension on String {
   String capitalize() {
     if (isEmpty) return this;

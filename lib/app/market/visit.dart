@@ -482,8 +482,18 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void openWhatsApp() async {
-    final Uri url = Uri.parse('whatsapp://send?phone=+252653227084');
-    if (await canLaunchUrl(url)) await launchUrl(url);
+    // 🔥 FIX: Use universal wa.me link to bypass app restrictions
+    final Uri url = Uri.parse('https://wa.me/252653227084');
+
+    try {
+      await launchUrl(url, mode: LaunchMode.externalApplication);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not open WhatsApp')),
+        );
+      }
+    }
   }
 
   @override

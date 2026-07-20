@@ -367,8 +367,8 @@ class _ChatCenterState extends State<ChatCenter> {
       child: BackdropFilter(
         filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
         child: Container(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16,
-              110), // Heavy bottom padding to sit above maincont nav bar
+          // 🔥 FIX: Reduced bottom padding from 110 to 85 to move the bar down
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 85),
           decoration: BoxDecoration(
             color: Colors.white.withOpacity(0.8),
             border:

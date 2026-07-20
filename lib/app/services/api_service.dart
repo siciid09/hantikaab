@@ -1,5 +1,7 @@
 // lib/services/api_service.dart
-
+import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/providers/brach.dart'; // 🔥 ADDED: For Localized View
+import 'package:hantikaab/app/pages/adddebit.dart';
 import 'dart:convert';
 import 'dart:io' show File; // For Logo Upload
 import 'dart:typed_data' show Uint8List; // For PDF
@@ -10,6 +12,7 @@ import 'package:hantikaab/app/services/activity_log.dart';
 import 'package:hantikaab/app/models/sale_transaction.dart' hide Customer;
 // --- Hantikaab Models ---
 import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/providers/brach.dart';
 import 'package:hantikaab/app/screens/models/appmodel.dart';
 import 'package:hantikaab/app/screens/models/datamodel.dart';
 //import 'package:hantikaab/app/models/sale_transaction.dart';
@@ -257,7 +260,7 @@ class DashboardSummary {
         : json;
 
     // Parse Accounts List
-    var accountsList = data['accounts'] as List? ?? [];
+    var accountsList = data['accountBalances'] as List? ?? [];
     List<AccountBalance> parsedAccounts = accountsList
         .map((i) => AccountBalance.fromJson(i as Map<String, dynamic>))
         .toList();
@@ -277,8 +280,7 @@ class DashboardSummary {
       newDebtsAmount: (data['newDebtsAmount'] as num?)?.toDouble() ?? 0.0,
       lowStockCount: (data['lowStockCount'] as num?)?.toInt() ?? 0,
       totalProducts: (data['totalProducts'] as num?)?.toInt() ?? 0,
-      outstandingInvoices:
-          (data['outstandingInvoices'] as num?)?.toDouble() ?? 0.0,
+      outstandingInvoices: (data['newDebtsAmount'] as num?)?.toDouble() ?? 0.0,
       totalPayables: (data['totalPayables'] as num?)?.toDouble() ?? 0.0,
       cashBalance: (data['cashBalance'] as num?)?.toDouble() ?? 0.0,
       profitMargin: (data['profitMargin'] as num?)?.toDouble() ?? 0.0,
@@ -312,8 +314,8 @@ class AccountBalance {
 
   factory AccountBalance.fromJson(Map<String, dynamic> json) {
     return AccountBalance(
-      name: json['method']?.toString() ?? 'Unknown',
-      value: (json['amount'] as num?)?.toDouble() ?? 0.0,
+      name: json['name']?.toString() ?? 'Unknown',
+      value: (json['value'] as num?)?.toDouble() ?? 0.0,
     );
   }
 }
@@ -862,7 +864,16 @@ class ApiService {
   }
 
   Uri _buildUri(String path, [Map<String, dynamic>? params]) {
-    final Map<String, dynamic> queryParameters = params ?? {};
+    // We create a new modifiable map from the passed params
+    final Map<String, dynamic> queryParameters =
+        Map<String, dynamic>.from(params ?? {});
+
+    // 🔥 GLOBAL LOCATION INTERCEPTOR: Automatically inject branchId into ALL requests
+    if (!queryParameters.containsKey('branchId')) {
+      // Pulls the assigned branch from the logged-in user profile, defaults to 'all' for admins
+      queryParameters['branchId'] =
+          _authProvider.user?.assignedBranchId ?? 'all';
+    }
 
     final stringParams = queryParameters.map((key, value) {
       if (value is DateTime) {
@@ -904,17 +915,6 @@ class ApiService {
             'API Error: ${response.statusCode} - ${response.reasonPhrase}');
       }
     }
-  }
-
-  Future<Uint8List> getDocumentPdf(
-      {required String type, required String id}) async {
-    final uri = _buildUri('documents/pdf', {
-      'type': type,
-      'id': id,
-    });
-
-    final response = await http.get(uri, headers: await _getHeaders());
-    return _handleRawResponse(response);
   }
 
   // ---
@@ -972,11 +972,15 @@ class ApiService {
   // --- DASHBOARD
   // ---
   Future<DashboardPageData> getDashboardPageData(
-      DateTime startDate, DateTime endDate, String currency) async {
+      DateTime startDate, DateTime endDate, String currency,
+      {String? branchId}) async {
+    // 🔥 1. Added branchId parameter
     final uri = _buildUri('dashboard', {
       'startDate': startDate,
       'endDate': endDate,
       'currency': currency,
+      if (branchId != null)
+        'branchId': branchId, // 🔥 2. Passed branchId to the API request
     });
 
     final response = await http.get(uri, headers: await _getHeaders());
@@ -991,12 +995,15 @@ class ApiService {
   // --- FINANCE
   // ---
   Future<FinanceOverviewData> getFinanceOverview(
-      DateTime startDate, DateTime endDate, String currency) async {
+      DateTime startDate, DateTime endDate, String currency,
+      {String? branchId}) async {
+    // 🔥 ADDED branchId
     final uri = _buildUri('finance', {
       'tab': 'Overview',
       'startDate': startDate,
       'endDate': endDate,
       'currency': currency,
+      if (branchId != null) 'branchId': branchId, // 🔥 ADDED
     });
     final response = await http.get(uri, headers: await _getHeaders());
     final json = _handleResponse(response);
@@ -1005,13 +1012,15 @@ class ApiService {
 
   Future<FinanceIncomeData> getFinanceIncomeData(
       DateTime startDate, DateTime endDate, String currency,
-      {int limit = 20}) async {
+      {int limit = 20, String? branchId}) async {
+    // 🔥 ADDED branchId
     final uri = _buildUri('finance', {
       'tab': 'Income',
       'startDate': startDate,
       'endDate': endDate,
       'currency': currency,
       'limit': limit,
+      if (branchId != null) 'branchId': branchId, // 🔥 ADDED
     });
     final response = await http.get(uri, headers: await _getHeaders());
     final json = _handleResponse(response);
@@ -1020,13 +1029,15 @@ class ApiService {
 
   Future<FinanceExpensesData> getFinanceExpensesData(
       DateTime startDate, DateTime endDate, String currency,
-      {int limit = 20}) async {
+      {int limit = 20, String? branchId}) async {
+    // 🔥 ADDED branchId
     final uri = _buildUri('finance', {
       'tab': 'Expenses',
       'startDate': startDate,
       'endDate': endDate,
       'currency': currency,
       'limit': limit,
+      if (branchId != null) 'branchId': branchId, // 🔥 ADDED
     });
     final response = await http.get(uri, headers: await _getHeaders());
     final json = _handleResponse(response);
@@ -1064,6 +1075,7 @@ class ApiService {
     String searchQuery = '',
     String view = 'dashboard',
     String? userId,
+    String? branchId, // 🔥 ADDED
   }) async {
     final uri = _buildUri('sales', {
       'view': view,
@@ -1074,6 +1086,7 @@ class ApiService {
       'status': status,
       'search': searchQuery,
       if (userId != null) 'userId': userId,
+      if (branchId != null) 'branchId': branchId, // 🔥 PASSED TO BACKEND
     });
     final response = await http.get(uri, headers: await _getHeaders());
     final json = _handleResponse(response);
@@ -1082,10 +1095,35 @@ class ApiService {
 
 // In ApiService class
   Future<Map<String, dynamic>> saveSaleTransaction(SaleTransaction sale,
-      {List<Map<String, dynamic>>? customItems}) async {
+      {List<Map<String, dynamic>>? customItems, String? branchId}) async {
     final uri = _buildUri('sales');
 
     final bodyMap = sale.toMapForApi();
+
+    // 🔥 PAYLOAD PARITY: Calculate Cost & Profit exactly like Next.js Web
+    double totalCost = 0.0;
+    double totalRevenue = 0.0;
+
+    for (var item in sale.items) {
+      // Safely parse cost, defaulting to 0 if null
+      double itemCost = 0.0;
+      try {
+        itemCost = item.costPrice ?? 0.0;
+      } catch (e) {}
+
+      totalCost += (itemCost * item.quantity);
+      totalRevenue +=
+          (item.pricePerUnit * item.quantity) * (1 - (item.discount / 100));
+    }
+
+    bodyMap['totalCost'] = totalCost;
+    bodyMap['totalProfit'] = totalRevenue - totalCost;
+
+    // 🔥 LEDGER ISOLATION: Inject explicit branch ID & warehouseId
+    final resolvedBranchId =
+        branchId ?? _authProvider.user?.assignedBranchId ?? 'all';
+    bodyMap['branchId'] = resolvedBranchId;
+    bodyMap['warehouseId'] = resolvedBranchId;
 
     // --- FIX START: Ensure name is sent ---
     bodyMap['saleDate'] = sale.createdAt.toDate().toIso8601String();
@@ -1124,12 +1162,6 @@ class ApiService {
     return Sale.fromJson(json);
   }
 
-  Future<Uint8List> getSalePdf(String saleId) async {
-    final uri = _buildUri('sales/$saleId/pdf');
-    final response = await http.get(uri, headers: await _getHeaders());
-    return _handleRawResponse(response);
-  }
-
   // ---
   // --- DEBTS
   // ---
@@ -1141,6 +1173,7 @@ class ApiService {
     int limit = 10,
     String statusFilter = 'unpaid',
     String searchQuery = '',
+    String? branchId, // 🔥 ADDED
   }) async {
     final uri = _buildUri('debts', {
       'currency': currency,
@@ -1150,6 +1183,7 @@ class ApiService {
       'limit': limit,
       'statusFilter': statusFilter,
       'searchQuery': searchQuery,
+      if (branchId != null) 'branchId': branchId, // 🔥 ADDED
     });
     final response = await http.get(uri, headers: await _getHeaders());
     final json = _handleResponse(response);
@@ -1164,6 +1198,8 @@ class ApiService {
     required String currency,
     String? reason,
     String? customerId,
+    String? branchId, // 🔥 ADDED
+    String? notes, // ADDED
   }) async {
     final uri = _buildUri('debts');
     final body = jsonEncode({
@@ -1174,6 +1210,8 @@ class ApiService {
       'currency': currency,
       'reason': reason ?? 'Quick Add Debt',
       'customerId': customerId,
+      if (branchId != null) 'branchId': branchId, // 🔥 INJECTED INTO PAYLOAD
+      if (notes != null) 'notes': notes, // ADDED
     });
 
     final response =
@@ -1272,6 +1310,8 @@ class ApiService {
     required String category,
     required String description,
     required DateTime date,
+    String? paymentMethod, // ADDED
+    String? branchId, // 🔥 Added
   }) async {
     final uri = _buildUri('expenses');
     final body = jsonEncode({
@@ -1280,6 +1320,8 @@ class ApiService {
       'category': category,
       'description': description,
       'date': date.toIso8601String(),
+      if (paymentMethod != null) 'paymentMethod': paymentMethod, // ADDED
+      if (branchId != null) 'branchId': branchId, // 🔥 Passed to payload
     });
 
     final response =
@@ -1293,6 +1335,8 @@ class ApiService {
     required String category,
     required String description,
     required DateTime date,
+    String? paymentMethod, // ADDED
+    String? branchId, // 🔥 Added
   }) async {
     final uri = _buildUri('incomes');
     final body = jsonEncode({
@@ -1301,6 +1345,8 @@ class ApiService {
       'category': category,
       'description': description,
       'date': date.toIso8601String(),
+      if (paymentMethod != null) 'paymentMethod': paymentMethod, // ADDED
+      if (branchId != null) 'branchId': branchId, // 🔥 Passed to payload
     });
 
     final response =
@@ -1311,8 +1357,9 @@ class ApiService {
   // ---
   // --- PRODUCTS
   // ---
-  Future<ProductStockKPIs> getProductsKPIs() async {
-    final uri = _buildUri('products', {'tab': 'stock'});
+  Future<ProductStockKPIs> getProductsKPIs({String? branchId}) async {
+    final uri = _buildUri('products',
+        {'tab': 'stock', if (branchId != null) 'branchId': branchId});
     final response = await http.get(uri, headers: await _getHeaders());
     final json = _handleResponse(response);
     return ProductStockKPIs.fromJson(json['kpis'] ?? {});
@@ -1401,8 +1448,10 @@ class ApiService {
     String? searchQuery,
     int page = 1,
     int limit = 10,
+    String? branchId, // 🔥 ADDED
   }) async {
     final uri = _buildUri('products', {
+      if (branchId != null) 'branchId': branchId, // 🔥 ADDED
       'tab': 'products',
       'currency': currency,
       if (category != null && category != 'Dhammaan' && category != 'All')
@@ -1429,11 +1478,15 @@ class ApiService {
   }
 
   Future<void> bulkDeleteProducts(List<String> productIds) async {
-    final uri = _buildUri('products/bulk-delete');
+    final uri = _buildUri('products');
     final body = jsonEncode({
-      'productIds': productIds,
+      'type': 'product',
+      'ids': productIds,
     });
-    await http.post(uri, headers: await _getHeaders(), body: body);
+    final request = http.Request('DELETE', uri);
+    request.headers.addAll(await _getHeaders());
+    request.body = body;
+    await http.Client().send(request);
   }
 
   Future<Uint8List> getProductReportPdf({
@@ -1442,13 +1495,15 @@ class ApiService {
     String? category,
     DateTime? startDate,
     DateTime? endDate,
+    String? branchId, // ADDED — backend already supports it
   }) async {
-    final uri = _buildUri('products/report', {
+    final uri = _buildUri('products/export', {
       'format': format,
       'currency': currency,
       if (category != null) 'category': category,
       if (startDate != null) 'startDate': startDate.toIso8601String(),
       if (endDate != null) 'endDate': endDate.toIso8601String(),
+      if (branchId != null) 'branchId': branchId,
     });
 
     final response = await http.get(uri, headers: await _getHeaders());
@@ -1460,7 +1515,8 @@ class ApiService {
   // ---
 // REPLACE YOUR EXISTING getAnalyticsPageData WITH THIS:
   Future<AnalyticsPageData> getAnalyticsPageData(
-      DateTime startDate, DateTime endDate, String currency) async {
+      DateTime startDate, DateTime endDate, String currency,
+      {String? branchId}) async {
     // 1. Helper function to fetch a single report view safely
     Future<dynamic> fetchView(String view) async {
       final uri = _buildUri('reports', {
@@ -1468,6 +1524,7 @@ class ApiService {
         'startDate': startDate,
         'endDate': endDate,
         'currency': currency,
+        if (branchId != null) 'branchId': branchId, // 🔥 ADDED
       });
       final response = await http.get(uri, headers: await _getHeaders());
       return _handleResponse(response);
@@ -1592,27 +1649,10 @@ class ApiService {
   }
 
   Future<Invoice> createInvoiceFromSale(String saleId) async {
-    // FIX: Fetch the specific sale to "create" (view) the invoice.
-    // Since there isn't a direct POST to create an invoice, we fetch the sale data.
-    // If your backend supports GET /api/sales/[id], we use that.
-    // Otherwise, we search for it.
-
-    final uri = _buildUri('sales', {
-      'view': 'history',
-      'searchQuery': saleId, // Search by ID to find the specific sale
-    });
-
+    final uri = _buildUri('sales/$saleId');
     final response = await http.get(uri, headers: await _getHeaders());
-    final json = _handleResponse(response);
+    final saleJson = _handleResponse(response);
 
-    final List<dynamic> results = json['salesList'] ?? [];
-    if (results.isEmpty) {
-      throw Exception("Sale not found");
-    }
-
-    final saleJson = results.first;
-
-    // Convert Sale JSON to Invoice Model
     return Invoice(
       id: saleJson['id'],
       customerName: saleJson['customerName'] ?? 'Unknown',
@@ -1825,26 +1865,6 @@ class ApiService {
   // == NEWLY ADDED: DRAFTS MANAGEMENT (Moving Logic Out of UI)
   // =========================================================================
 
-  /// Returns a stream of drafts for real-time UI updates.
-  Stream<List<Map<String, dynamic>>> getDraftsStream() {
-    final storeId = _storeId;
-    if (storeId.isEmpty) return const Stream.empty();
-
-    return FirebaseFirestore.instance
-        .collection('stores')
-        .doc(storeId)
-        .collection('drafts')
-        .orderBy('createdAt', descending: true)
-        .snapshots()
-        .map((snapshot) {
-      return snapshot.docs.map((doc) {
-        final data = doc.data();
-        data['id'] = doc.id; // Include the ID in the map
-        return data;
-      }).toList();
-    });
-  }
-
 // =========================================================================
   // == NEWLY ADDED: PRINTER SUPPORT
   // =========================================================================
@@ -1898,9 +1918,31 @@ class ApiService {
     return result.map((e) => e as Map<String, dynamic>).toList();
   }
 
-  Future<void> createSale(Map<String, Object?> saleData) async {}
-
-  Future<dynamic> getProducts() async {}
+  Future<Map<String, dynamic>> registerStore({
+    required String phone,
+    required String password,
+    required String name,
+    required String businessName,
+    required String address,
+    required String businessType,
+    required String uid,
+    required List<String> currencies,
+  }) async {
+    final uri = _buildUri('register');
+    final body = jsonEncode({
+      'phone': phone,
+      'password': password,
+      'name': name,
+      'businessName': businessName,
+      'address': address,
+      'businessType': businessType,
+      'uid': uid,
+      'currencies': currencies,
+    });
+    final response =
+        await http.post(uri, headers: await _getHeaders(), body: body);
+    return _handleResponse(response);
+  }
 
   // lib/services/api_service.dart
 

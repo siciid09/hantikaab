@@ -1,8 +1,14 @@
 // File: lib/app/screens/sales_screen.dart
 
 import 'dart:async';
+// Hantikaab Imports
+import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/pages/add_sale.dart';
+import 'package:hantikaab/app/providers/brach.dart'; // 🔥 ADDED THIS TO FIX THE ERROR
+import 'package:hantikaab/app/screens/models/appmodel.dart';
 import 'dart:typed_data';
-
+import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/pages/add_sale.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
@@ -82,6 +88,7 @@ class _SalesScreenState extends State<SalesScreen>
   String _selectedCurrency = 'USD';
   bool _dataInitialized = false;
   Map<String, dynamic> _storeDetails = {};
+  String _currentBranchId = ''; // 🔥 ADDED: Track active location
 
   pw.ImageProvider? _cachedLogo;
   bool _hasAttemptedLogoLoad = false;
@@ -109,13 +116,23 @@ class _SalesScreenState extends State<SalesScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _apiService = Provider.of<ApiService>(context, listen: false);
+
+    // 🔥 ISOLATED HISTORY: Listen to active branch!
+    final activeBranchId =
+        Provider.of<BranchProvider>(context).currentBranch?.id ?? 'all';
+
     if (!_dataInitialized) {
-      _apiService = Provider.of<ApiService>(context, listen: false);
+      _currentBranchId = activeBranchId;
       _settingsStream = _apiService.getSettingsStream();
       _fetchStoreDetails();
       _setInitialDateFilter();
-      // Start fetching immediately for skeleton to show
       _fetchData();
+      _dataInitialized = true;
+    } else if (_currentBranchId != activeBranchId) {
+      // Refresh instantly if Admin switches locations
+      _currentBranchId = activeBranchId;
+      _handleRefresh();
     }
   }
 
@@ -162,6 +179,7 @@ class _SalesScreenState extends State<SalesScreen>
         searchQuery: _salesSearchController.text.trim(),
         view: 'dashboard',
         userId: filterUserId,
+        branchId: _currentBranchId, // 🔥 ISOLATED HISTORY
       );
     });
   }
@@ -296,6 +314,7 @@ class _SalesScreenState extends State<SalesScreen>
         page: 1,
         status: status,
         view: 'list',
+        branchId: _currentBranchId, // 🔥 ISOLATED PDF
       );
 
       final List<Map<String, dynamic>> reportData = data.salesList.map((d) {
@@ -343,6 +362,7 @@ class _SalesScreenState extends State<SalesScreen>
         builder: (context) => BulkDeleteScreen(
           apiService: _apiService,
           currency: _selectedCurrency,
+          branchId: _currentBranchId, // 🔥 ADDED
           onDeleted: () {
             _handleRefresh();
           },
@@ -413,6 +433,8 @@ class _SalesScreenState extends State<SalesScreen>
                       _buildSkeletonView(isDarkMode)
                     else
                       FutureBuilder<SalesPageData>(
+                        // 🔥 FIX: Forces UI to wipe old data on branch switch
+                        key: ValueKey(_currentBranchId),
                         future: _pageDataFuture,
                         builder: (context, snapshot) {
                           if (snapshot.connectionState ==
@@ -770,12 +792,16 @@ class _SalesScreenState extends State<SalesScreen>
     required List<Sale> salesList,
   }) {
     // 🔥 LOW-COST PROFIT CALCULATION: Calculate instantly on the frontend
+    // 🔥 FIX: Calculate Profit and check for missing costs
+    bool hasMissingCosts = false;
     double totalProfit = salesList.fold(0.0, (sum, sale) {
       double saleCost = sale.items.fold(0.0, (iSum, item) {
-        // Try/catch ensures it won't crash on old sales missing costPrice
         try {
-          return iSum + ((item.costPrice ?? 0.0) * item.quantity);
+          double cost = item.costPrice ?? 0.0;
+          if (cost <= 0.0) hasMissingCosts = true;
+          return iSum + (cost * item.quantity);
         } catch (e) {
+          hasMissingCosts = true;
           return iSum;
         }
       });
@@ -790,10 +816,13 @@ class _SalesScreenState extends State<SalesScreen>
         const Color(0xFF4CAF50), // Green
       ),
       SalesMetric(
-        "Macaashka (Profit)", // 🔥 NEW PROFIT CARD
-        "$_selectedCurrency ${_formatNumber(totalProfit, _selectedCurrency)}",
+        "Macaashka (Profit)",
+        // 🔥 Show warning if costs are missing!
+        hasMissingCosts
+            ? "Costs Missing"
+            : "$_selectedCurrency ${_formatNumber(totalProfit, _selectedCurrency)}",
         Ionicons.trending_up_outline,
-        const Color(0xFF0b65dd), // Bold Blue
+        hasMissingCosts ? Colors.orange : const Color(0xFF0b65dd),
       ),
       SalesMetric(
         "Tirada Iibka", // Transactions
@@ -2073,20 +2102,47 @@ class ViewSaleDetailsPage extends StatelessWidget {
                       valueColor: Colors.red),
                   const Divider(),
                   // 🔥 NEW PROFIT ROW
+                  // 🔥 NEW PROFIT ROW WITH MISSING COST WARNING
                   Builder(builder: (context) {
+                    bool missingCost = false;
                     double totalCost = sale.items.fold(0.0, (sum, item) {
                       try {
-                        return sum + ((item.costPrice ?? 0.0) * item.quantity);
+                        double cost = item.costPrice ?? 0.0;
+                        if (cost <= 0.0) missingCost = true;
+                        return sum + (cost * item.quantity);
                       } catch (e) {
+                        missingCost = true;
                         return sum;
                       }
                     });
+
                     double profit = sale.totalAmount - totalCost;
-                    return _buildDetailRow(
-                      "Macaashka (Net Profit)",
-                      NumberFormat.simpleCurrency(name: sale.currency)
-                          .format(profit),
-                      valueColor: Colors.blue.shade700, // Bold Blue Text
+
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _buildDetailRow(
+                          "Macaashka (Net Profit)",
+                          missingCost
+                              ? "Missing Costs"
+                              : NumberFormat.simpleCurrency(name: sale.currency)
+                                  .format(profit),
+                          valueColor: missingCost
+                              ? Colors.orange
+                              : Colors.blue.shade700,
+                        ),
+                        if (missingCost)
+                          const Padding(
+                            padding: EdgeInsets.only(top: 4.0),
+                            child: Text(
+                              "Qaar ka mid ah alaabta cost-kooda lama gelin.",
+                              style: TextStyle(
+                                  color: Colors.orange,
+                                  fontSize: 12,
+                                  fontStyle: FontStyle.italic),
+                            ),
+                          )
+                      ],
                     );
                   }),
                 ],
@@ -2123,11 +2179,13 @@ class ViewSaleDetailsPage extends StatelessWidget {
 class BulkDeleteScreen extends StatefulWidget {
   final ApiService apiService;
   final String currency;
+  final String branchId; // 🔥 ADDED
   final VoidCallback onDeleted;
   const BulkDeleteScreen(
       {super.key,
       required this.apiService,
       required this.currency,
+      required this.branchId, // 🔥 ADDED
       required this.onDeleted});
   @override
   State<BulkDeleteScreen> createState() => _BulkDeleteScreenState();
@@ -2148,12 +2206,14 @@ class _BulkDeleteScreenState extends State<BulkDeleteScreen> {
   Future<void> _load() async {
     try {
       final data = await widget.apiService.getSalesPageData(
-          currency: widget.currency,
-          startDate: DateTime(2020),
-          endDate: DateTime.now(),
-          page: 1,
-          status: 'all',
-          view: 'list');
+        currency: widget.currency,
+        startDate: DateTime(2020),
+        endDate: DateTime.now(),
+        page: 1,
+        status: 'all',
+        view: 'list',
+        branchId: widget.branchId, // 🔥 ISOLATED BULK DELETE
+      );
       setState(() {
         _sales = data.salesList;
         _isLoading = false;

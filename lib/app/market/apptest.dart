@@ -5,7 +5,7 @@ import 'package:flutter/material.dart';
 // (Removed cart.dart and checkout.dart to prevent dynamic state crashes)
 // ============================================================================
 import 'cate.dart';
-import 'mainct.dart';
+import 'nav.dart';
 import 'eabout.dart';
 import 'explore.dart';
 import 'chat.dart'; // Contains your Chat screen

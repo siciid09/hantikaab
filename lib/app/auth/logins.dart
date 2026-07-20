@@ -5,7 +5,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:provider/provider.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:url_launcher/url_launcher.dart';
-
+import 'dart:async';
 import 'package:hantikaab/app/auth/authprovider.dart';
 import 'package:hantikaab/app/auth/registration_screen.dart';
 
@@ -76,11 +76,10 @@ class _AuthScreenState extends State<AuthScreen> {
     super.initState();
     _selectedCountry = CountryConfig.somalia();
     _countries = [_selectedCountry];
-    _fetchCountries();
+
+    _fetchCountriesFast();
 
     // 🛡️ THE BUSY STATE UNLOCKER (Busy-Flag Safety)
-    // Resets the UI status to 'unauthenticated' (idle) immediately.
-    // This stops the spinning button without hitting Firebase unnecessarily.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final auth = Provider.of<AppAuthProvider>(context, listen: false);
       if (auth.status != AuthStatus.unauthenticated) {
@@ -89,18 +88,19 @@ class _AuthScreenState extends State<AuthScreen> {
     });
   }
 
-Future<void> _fetchCountries() async {
+  Future<void> _fetchCountriesFast() async {
     try {
-      // Point directly to the single document
+      // 🔥 CACHE FIRST + TIMEOUT: Prevents the app from freezing if Firebase is stuck on startup
       final docSnap = await FirebaseFirestore.instance
           .collection('wadano')
           .doc('country_list')
-          .get();
+          .get(const GetOptions(source: Source.serverAndCache))
+          .timeout(const Duration(seconds: 5)); // Fails safe if offline
 
       if (docSnap.exists && docSnap.data() != null) {
-        // Extract the array from the document
-        final List<dynamic> allCountries = docSnap.data()!['all_countries'] ?? [];
-        
+        final List<dynamic> allCountries =
+            docSnap.data()!['all_countries'] ?? [];
+
         final loadedCountries = allCountries.map((data) {
           return CountryConfig.fromMap(Map<String, dynamic>.from(data));
         }).toList();
@@ -129,12 +129,15 @@ Future<void> _fetchCountries() async {
     super.dispose();
   }
 
-  String get _fullPhoneNumber {
-    String rawNumber = _phoneController.text.trim();
-    if (rawNumber.startsWith('0')) {
-      rawNumber = rawNumber.substring(1);
+  String get _fullIdentifier {
+    String rawInput = _phoneController.text.trim();
+    if (rawInput.contains('@')) {
+      return rawInput; // It's an email address
     }
-    return "+${_selectedCountry.dialCode}$rawNumber";
+    if (rawInput.startsWith('0')) {
+      rawInput = rawInput.substring(1);
+    }
+    return "+${_selectedCountry.dialCode}$rawInput";
   }
 
   // --- ACTIONS ---
@@ -150,7 +153,7 @@ Future<void> _fetchCountries() async {
     setState(() => _isLoading = true);
     try {
       await FirebaseFirestore.instance.collection('support_requests').add({
-        'phone': _fullPhoneNumber,
+        'identifier': _fullIdentifier,
         'type': 'forgot_password',
         'status': 'pending',
         'timestamp': FieldValue.serverTimestamp(),
@@ -175,14 +178,15 @@ Future<void> _fetchCountries() async {
 
   void _handleContinue() async {
     setState(() => _inlineError = null);
-    final phone = _phoneController.text.trim();
+    final input = _phoneController.text.trim();
 
-    if (phone.isEmpty) {
-      setState(() => _inlineError = "Please enter your mobile number");
+    if (input.isEmpty) {
+      setState(() => _inlineError = "Please enter your email or mobile number");
       return;
     }
 
-    if (phone.length != _selectedCountry.digits) {
+    // Only strictly validate digit length if it is NOT an email address
+    if (!input.contains('@') && input.length != _selectedCountry.digits) {
       setState(() => _inlineError =
           "Number must be ${_selectedCountry.digits} digits for ${_selectedCountry.name}");
       return;
@@ -192,7 +196,7 @@ Future<void> _fetchCountries() async {
     final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
 
     try {
-      bool exists = await authProvider.checkUserExists(_fullPhoneNumber);
+      bool exists = await authProvider.checkUserExists(_fullIdentifier);
 
       if (mounted) {
         setState(() {
@@ -204,7 +208,7 @@ Future<void> _fetchCountries() async {
               context,
               MaterialPageRoute(
                 builder: (_) =>
-                    RegistrationScreen(initialPhone: _fullPhoneNumber),
+                    RegistrationScreen(initialPhone: _fullIdentifier),
               ),
             );
           }
@@ -233,7 +237,7 @@ Future<void> _fetchCountries() async {
     final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
 
     String? error =
-        await authProvider.signInWithPhonePassword(_fullPhoneNumber, password);
+        await authProvider.signInWithPhonePassword(_fullIdentifier, password);
 
     if (mounted) {
       if (error != null) {
@@ -245,7 +249,11 @@ Future<void> _fetchCountries() async {
         try {
           await authProvider.refreshUser();
         } catch (e) {}
-        // Success state is handled by AuthWrapper
+
+        // 🔥 FIX 2: Stop the button spinner safely if the app hasn't navigated yet
+        if (mounted) {
+          setState(() => _isLoading = false);
+        }
       }
     }
   }
@@ -538,16 +546,12 @@ Future<void> _fetchCountries() async {
           Expanded(
             child: TextFormField(
               controller: _phoneController,
-              keyboardType: TextInputType.phone,
+              keyboardType: TextInputType.emailAddress,
               autofocus: true,
-              inputFormatters: [
-                LengthLimitingTextInputFormatter(_selectedCountry.digits),
-                FilteringTextInputFormatter.digitsOnly
-              ],
               style: GoogleFonts.poppins(
-                  fontSize: 18, fontWeight: FontWeight.w600),
+                  fontSize: 16, fontWeight: FontWeight.w600),
               decoration: InputDecoration(
-                  hintText: "63 4444444",
+                  hintText: "Email or Phone",
                   hintStyle: GoogleFonts.poppins(color: Colors.grey[400]),
                   border: InputBorder.none,
                   contentPadding: const EdgeInsets.symmetric(horizontal: 16)),
@@ -571,7 +575,7 @@ Future<void> _fetchCountries() async {
               Icon(Ionicons.phone_portrait_outline,
                   color: _primaryColor, size: 18),
               const SizedBox(width: 10),
-              Text(_fullPhoneNumber,
+              Text(_fullIdentifier,
                   style: GoogleFonts.poppins(
                       fontWeight: FontWeight.bold,
                       color: _primaryColor,

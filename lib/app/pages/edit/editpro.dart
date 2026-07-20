@@ -5,8 +5,12 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
+import 'package:hantikaab/app/providers/brach.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:image_cropper/image_cropper.dart';
 import 'package:provider/provider.dart';
+import 'dart:convert';
+import 'package:shared_preferences/shared_preferences.dart';
 
 // --- FIREBASE IMPORTS ---
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -17,7 +21,7 @@ import 'package:hantikaab/app/auth/authprovider.dart';
 import 'package:hantikaab/app/widgets/reusablewidgets.dart';
 import 'package:hantikaab/app/screens/settings.dart';
 import 'package:hantikaab/app/services/api_service.dart';
-import 'package:hantikaab/app/screens/models/appmodel.dart'; // Ensure Product model is imported
+import 'package:hantikaab/app/screens/models/appmodel.dart';
 
 // =============================================================================
 // 🧠 HELPER CLASSES
@@ -126,13 +130,9 @@ class EditProductService {
 
 class EditProductScreen extends StatefulWidget {
   final String productId;
-  final Product? product; // 🔥 NEW: Accept Product Object directly
+  final Product? product;
 
-  const EditProductScreen(
-      {super.key,
-      required this.productId,
-      this.product // Optional: Can be null if opening from notification
-      });
+  const EditProductScreen({super.key, required this.productId, this.product});
 
   @override
   State<EditProductScreen> createState() => _EditProductScreenState();
@@ -152,9 +152,18 @@ class _EditProductScreenState extends State<EditProductScreen> {
   final _nameController = TextEditingController();
   final _quantityController = TextEditingController();
   final _descriptionController = TextEditingController();
-  final _categoryController = TextEditingController();
+  final _categoryController =
+      TextEditingController(); // Store Internal Category
   final _warehouseController = TextEditingController();
   final _expiryDateController = TextEditingController();
+
+  // --- MARKETPLACE FIELDS ---
+  Map<String, List<String>> _marketplaceCategories = {};
+  String? _selectedMarketCategory;
+  String? _selectedSubcategory;
+  String _selectedCondition = 'new';
+
+  bool _isPublic = true;
 
   // Dynamic Lists
   List<_PriceField> _priceFields = [];
@@ -168,23 +177,106 @@ class _EditProductScreenState extends State<EditProductScreen> {
 
   // Data Sources
   List<String> _categories = [];
-  List<String> _warehouses = [];
+  List<Map<String, String>> _warehouses = [];
+  String? _selectedWarehouseId;
 
   @override
   void initState() {
     super.initState();
 
-    // 🔥 CRITICAL FIX: If product is passed, load it IMMEDIATELY
     if (widget.product != null) {
-      _isLoading = false; // Stop spinner immediately
-      _populateFromProductObject(widget.product!); // Fill the text fields
+      _isLoading = false;
+      _populateFromProductObject(widget.product!);
     } else {
-      _isLoading = true; // Start spinner if we need to fetch from server
+      _isLoading = true;
     }
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _initData();
     });
+  }
+
+  Future<void> _loadMarketplaceCategories() async {
+    final prefs = await SharedPreferences.getInstance();
+
+    // Kept your original cache keys
+    const cacheKey = 'market_categories_cache';
+    const cacheTimeKey = 'market_categories_time';
+
+    final cachedData = prefs.getString(cacheKey);
+    final cacheTime = prefs.getInt(cacheTimeKey) ?? 0;
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    if (cachedData != null && (now - cacheTime) < 172800000) {
+      _parseCategoriesMap(jsonDecode(cachedData));
+      return;
+    }
+
+    try {
+      // Assuming you already fixed the 'cates' typo to 'cate' here
+      final snap = await FirebaseFirestore.instance.collection('cate').get();
+      List<dynamic> allCategories = [];
+
+      for (var doc in snap.docs) {
+        final data = doc.data();
+        data['id'] = data['id'] ?? doc.id;
+        allCategories.add(data);
+      }
+
+      if (allCategories.isNotEmpty) {
+        await prefs.setString(cacheKey, jsonEncode(allCategories));
+        await prefs.setInt(cacheTimeKey, now);
+        _parseCategoriesMap(allCategories);
+      }
+    } catch (e) {
+      if (cachedData != null) _parseCategoriesMap(jsonDecode(cachedData));
+    }
+  }
+
+  void _parseCategoriesMap(List<dynamic> rawList) {
+    Map<String, List<String>> newMap = {};
+
+    // 1. First Pass: Get all Main Categories (level 0)
+    for (var cat in rawList) {
+      if (cat['level'] == 0 ||
+          cat['parentId'] == null ||
+          cat['parentId'] == '') {
+        String mainName = cat['name']?['en'] ?? cat['id'] ?? 'Unknown';
+        newMap[mainName] = [];
+      }
+    }
+
+    // 2. Second Pass: Map Subcategories (level 1) to their Parents
+    for (var cat in rawList) {
+      if (cat['level'] == 1 ||
+          (cat['parentId'] != null && cat['parentId'] != '')) {
+        String childName = cat['name']?['en'] ?? cat['id'] ?? 'Unknown';
+        String parentId = cat['parentId'];
+
+        var parentDoc =
+            rawList.firstWhere((p) => p['id'] == parentId, orElse: () => null);
+
+        if (parentDoc != null) {
+          String parentName =
+              parentDoc['name']?['en'] ?? parentDoc['id'] ?? 'Unknown';
+
+          if (newMap.containsKey(parentName)) {
+            if (!newMap[parentName]!.contains(childName)) {
+              newMap[parentName]!.add(childName);
+            }
+          } else {
+            newMap[parentName] = [childName];
+          }
+        }
+      }
+    }
+
+    if (mounted && newMap.isNotEmpty) {
+      setState(() {
+        _marketplaceCategories.clear();
+        _marketplaceCategories.addAll(newMap);
+      });
+    }
   }
 
   @override
@@ -199,7 +291,6 @@ class _EditProductScreenState extends State<EditProductScreen> {
     for (var field in _variantFields) field.dispose();
     super.dispose();
   }
-// inside editpro.dart -> _EditProductScreenState
 
   Future<void> _initData() async {
     final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
@@ -208,15 +299,12 @@ class _EditProductScreenState extends State<EditProductScreen> {
     _apiService = Provider.of<ApiService>(context, listen: false);
 
     try {
-      // 1. Load Dropdown Data (Settings, Categories, Warehouses)
-      // We do NOT wait for 'getProduct' if we already have widget.product
       final futures = <Future<dynamic>>[
         _apiService.getSettings(),
         _apiService.getCategories(),
         _fetchWarehouses(),
       ];
 
-      // Only fetch product from server if we DON'T have it passed from Inventory
       if (widget.product == null) {
         futures.add(_service.getProduct(widget.productId));
       }
@@ -225,9 +313,10 @@ class _EditProductScreenState extends State<EditProductScreen> {
 
       if (!mounted) return;
 
+      _loadMarketplaceCategories();
       final settings = results[0] as StoreSettings;
       final categories = results[1] as List<String>;
-      final warehouses = results[2] as List<String>;
+      final warehouses = results[2] as List<Map<String, String>>;
 
       setState(() {
         _availableCurrencies =
@@ -235,7 +324,6 @@ class _EditProductScreenState extends State<EditProductScreen> {
         _categories = categories;
         _warehouses = warehouses;
 
-        // 2. Populate form from Server Data ONLY if we didn't have local data
         if (widget.product == null && results.length > 3) {
           final productDoc = results[3] as DocumentSnapshot;
           if (productDoc.exists) {
@@ -243,7 +331,6 @@ class _EditProductScreenState extends State<EditProductScreen> {
           }
         }
 
-        // Ensure loading is off
         _isLoading = false;
       });
     } catch (e) {
@@ -252,7 +339,6 @@ class _EditProductScreenState extends State<EditProductScreen> {
     }
   }
 
-  // 🔥 Helper: Populate UI from passed Product Object (INSTANT)
   void _populateFromProductObject(Product p) {
     _nameController.text = p.name;
     _quantityController.text = p.quantity.toString();
@@ -267,7 +353,6 @@ class _EditProductScreenState extends State<EditProductScreen> {
           p.expiryDate!.toDate().toIso8601String().split('T')[0];
     }
 
-    // Load Prices
     _priceFields.clear();
     final usedCurrencies =
         {...p.salePrices.keys, ...p.costPrices.keys}.toList();
@@ -288,7 +373,6 @@ class _EditProductScreenState extends State<EditProductScreen> {
       }
     }
 
-    // Load Variants
     _variantFields.clear();
     for (var opt in p.options) {
       _variantFields.add(_VariantField(
@@ -299,15 +383,23 @@ class _EditProductScreenState extends State<EditProductScreen> {
     }
   }
 
-  // Helper: Populate UI from Firestore Map (FALLBACK)
   void _populateFromFirestore(Map<String, dynamic> data) {
     _nameController.text = data['name'] ?? '';
     _quantityController.text = (data['quantity'] ?? 0).toString();
     _originalQuantity = (data['quantity'] ?? 0);
     _descriptionController.text = data['description'] ?? '';
-    _categoryController.text = data['category'] ?? '';
+    _categoryController.text = data['customCategory'] ?? data['category'] ?? '';
     _warehouseController.text = data['warehouseName'] ?? 'Main';
     _existingImageUrl = data['imageUrl'];
+
+    _isPublic = data['isMarketplaceItem'] ?? true;
+
+    if (_isPublic && _marketplaceCategories.keys.contains(data['category'])) {
+      _selectedMarketCategory = data['category'];
+    }
+
+    _selectedSubcategory = data['subcategory'];
+    _selectedCondition = data['condition'] ?? 'new';
 
     if (data['expiryDate'] != null) {
       if (data['expiryDate'] is Timestamp) {
@@ -354,14 +446,33 @@ class _EditProductScreenState extends State<EditProductScreen> {
     }
   }
 
-  Future<List<String>> _fetchWarehouses() async {
+  // 🔥 FIX: Now fetching from "prolocations" for exact Web match
+  Future<List<Map<String, String>>> _fetchWarehouses() async {
     try {
+      debugPrint("🔍 [WAREHOUSE DEBUG] Fetching for storeId: '$_storeId'");
+
       final snapshot = await FirebaseFirestore.instance
-          .collection('warehouses')
+          .collection('prolocations')
           .where('storeId', isEqualTo: _storeId)
           .get();
-      return snapshot.docs.map((doc) => doc['name'] as String).toList();
-    } catch (e) {
+
+      debugPrint(
+          "✅ [WAREHOUSE DEBUG] Found ${snapshot.docs.length} warehouses!");
+
+      return snapshot.docs.map((doc) {
+        final data = doc.data();
+        return {
+          'id': doc.id,
+          // Safely grab the name, or provide a fallback if it's missing
+          'name': data.containsKey('name')
+              ? data['name'].toString()
+              : 'Bakhaar Aan Magac Lahayn'
+        };
+      }).toList();
+    } catch (e, stacktrace) {
+      // THIS PRINTS THE EXACT ERROR IN YOUR TERMINAL
+      debugPrint("❌ [WAREHOUSE ERROR] Fetch failed: $e");
+      debugPrint("Stacktrace: $stacktrace");
       return [];
     }
   }
@@ -423,9 +534,10 @@ class _EditProductScreenState extends State<EditProductScreen> {
 
   Future<void> _validateAndSave() async {
     if (!_formKey.currentState!.validate() || _currentUser == null) return;
+
     if (_categoryController.text.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Fadlan qaybta (Category) geli.")));
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text("Fadlan Qaybta Bakhaarka (Internal Category) geli.")));
       return;
     }
 
@@ -467,6 +579,14 @@ class _EditProductScreenState extends State<EditProductScreen> {
   }
 
   Future<void> _updateProduct() async {
+    final branchProv = Provider.of<BranchProvider>(context, listen: false);
+    if (!branchProv.isTransactable) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text("Please select a specific branch, not 'All Branches'."),
+          backgroundColor: Colors.red));
+      return;
+    }
+
     setState(() => _isSaving = true);
 
     try {
@@ -475,11 +595,25 @@ class _EditProductScreenState extends State<EditProductScreen> {
 
       final Map<String, double> salePrices = {};
       final Map<String, double> costPrices = {};
+      double fallbackSale = 0.0;
+      double fallbackCost = 0.0;
+
       for (var field in _priceFields) {
-        final s = double.tryParse(field.saleController.text);
-        final c = double.tryParse(field.costController.text);
-        if (s != null) salePrices[field.currency] = s;
-        if (c != null) costPrices[field.currency] = c;
+        String cleanSale =
+            field.saleController.text.replaceAll(RegExp(r'[^0-9.]'), '');
+        String cleanCost =
+            field.costController.text.replaceAll(RegExp(r'[^0-9.]'), '');
+        final s = double.tryParse(cleanSale);
+        final c = double.tryParse(cleanCost);
+
+        if (s != null) {
+          salePrices[field.currency] = s;
+          if (fallbackSale == 0.0) fallbackSale = s;
+        }
+        if (c != null) {
+          costPrices[field.currency] = c;
+          if (fallbackCost == 0.0) fallbackCost = c;
+        }
       }
 
       List<Map<String, dynamic>> options = [];
@@ -495,38 +629,56 @@ class _EditProductScreenState extends State<EditProductScreen> {
         'quantity': newQuantity,
         'salePrices': salePrices,
         'costPrices': costPrices,
+        'salePrice': fallbackSale,
+        'costPrice': fallbackCost,
         'options': options,
         'description': _descriptionController.text.isNotEmpty
             ? _descriptionController.text
             : null,
-        'category': _categoryController.text.trim(),
+        // 🔥 MARKETPLACE INJECTIONS
+        'category': _isPublic
+            ? (_selectedMarketCategory ?? _categoryController.text.trim())
+            : _categoryController.text.trim(),
+        'subcategory': _isPublic ? _selectedSubcategory : null,
+        'customCategory':
+            _categoryController.text.trim(), // Store Internal Category
+        'condition': _selectedCondition,
+        'isMarketplaceItem': _isPublic,
+        // -------------------------
         'warehouseName': _warehouseController.text.trim(),
+        'warehouseId': _selectedWarehouseId,
         'expiryDate': _expiryDateController.text.isNotEmpty
             ? Timestamp.fromDate(DateTime.parse(_expiryDateController.text))
             : null,
       };
 
-      await _service.updateProduct(
-        widget.productId,
-        productData,
-        _newProductImageFile,
-        _storeId,
-        quantityChange: quantityChange,
-        userId: _currentUser!.uid,
-        userName: _currentUser!.name ?? 'Admin',
-      );
+      await _service
+          .updateProduct(
+            widget.productId,
+            productData,
+            _newProductImageFile,
+            _storeId,
+            quantityChange: quantityChange,
+            userId: _currentUser?.uid ?? 'unknown',
+            userName: _currentUser?.name ?? 'Admin',
+          )
+          .timeout(const Duration(seconds: 10));
 
       if (mounted) {
         setState(() => _isSaving = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text("Product Updated Successfully!")));
-        Navigator.pop(context);
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text("Product Updated Successfully!"),
+          backgroundColor: Colors.green,
+        ));
+        Navigator.pop(context, true);
       }
     } catch (e) {
       if (mounted) {
         setState(() => _isSaving = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text("Error updating product: $e")));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text("Network Error/Timeout: Couldn't update product.",
+                style: const TextStyle(color: Colors.white)),
+            backgroundColor: Colors.red));
       }
     }
   }
@@ -551,13 +703,6 @@ class _EditProductScreenState extends State<EditProductScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Edit Product'),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.qr_code, color: Colors.black),
-            onPressed: () {}, // Removed complex QR logic for cleaner file
-            tooltip: "Save QR",
-          )
-        ],
       ),
       body: _isLoading
           ? _buildSkeletonLoading()
@@ -602,23 +747,111 @@ class _EditProductScreenState extends State<EditProductScreen> {
                         ),
                       ),
 
-                      // Category & Warehouse
+                      // SMART Category & Warehouse Section
                       SectionCard(
-                        title: "Qaybta & Bakhaarka",
+                        title: _isPublic
+                            ? "Qaybaha (Marketplace & Store)"
+                            : "Qaybta Bakhaarka (Store Category)",
                         child: Column(
                           children: [
+                            // 🔥 ALWAYS VISIBLE: Internal Store Category
                             _buildHybridInput(
                               controller: _categoryController,
-                              label: "Qor ama Dooro Qaybta (Category)",
+                              label: "Qaybta Bakhaarka (Internal Category) *",
                               items: _categories,
                               icon: Ionicons.pricetag_outline,
                             ),
+                            const SizedBox(height: 12),
+
+                            if (_isPublic) ...[
+                              // Category Dropdown
+                              DropdownButtonFormField<String>(
+                                value: _selectedMarketCategory,
+                                decoration: InputDecoration(
+                                  labelText:
+                                      'Qaybta Guud (Marketplace Category)',
+                                  prefixIcon: const Icon(Ionicons.grid_outline),
+                                  border: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(12)),
+                                ),
+                                items: _marketplaceCategories.keys
+                                    .map((c) => DropdownMenuItem<String>(
+                                        value: c, child: Text(c)))
+                                    .toList(),
+                                onChanged: (val) {
+                                  setState(() {
+                                    _selectedMarketCategory = val;
+                                    _selectedSubcategory = null;
+                                  });
+                                },
+                              ),
+                              const SizedBox(height: 12),
+
+                              // Subcategory Dropdown
+                              DropdownButtonFormField<String>(
+                                value: _selectedSubcategory,
+                                decoration: InputDecoration(
+                                  labelText: 'Qaybta Hoose (Subcategory)',
+                                  prefixIcon: const Icon(Ionicons.list_outline),
+                                  border: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(12)),
+                                ),
+                                items: (_selectedMarketCategory != null
+                                        ? _marketplaceCategories[
+                                            _selectedMarketCategory]!
+                                        : [])
+                                    .map((c) => DropdownMenuItem<String>(
+                                        value: c, child: Text(c)))
+                                    .toList(),
+                                onChanged: (val) =>
+                                    setState(() => _selectedSubcategory = val),
+                              ),
+                              const SizedBox(height: 12),
+                            ],
+
+                            // Condition Dropdown
+                            DropdownButtonFormField<String>(
+                              value: _selectedCondition,
+                              decoration: InputDecoration(
+                                labelText: 'Xaaladda (Condition)',
+                                prefixIcon: const Icon(Ionicons.star_outline),
+                                border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(12)),
+                              ),
+                              items: const [
+                                DropdownMenuItem(
+                                    value: 'new', child: Text('Cusub (New)')),
+                                DropdownMenuItem(
+                                    value: 'used_like_new',
+                                    child:
+                                        Text('Sida Cusub (Used - Like New)')),
+                                DropdownMenuItem(
+                                    value: 'used_good',
+                                    child: Text('Wanaagsan (Used - Good)')),
+                                DropdownMenuItem(
+                                    value: 'used_fair',
+                                    child: Text('Caadi (Used - Fair)')),
+                              ],
+                              onChanged: (val) => setState(
+                                  () => _selectedCondition = val ?? 'new'),
+                            ),
                             const SizedBox(height: 16),
+
+                            // Warehouse Input
                             _buildHybridInput(
                               controller: _warehouseController,
-                              label: "Qor ama Dooro Bakhaarka",
-                              items: _warehouses,
+                              label: "Bakhaarka (Warehouse) *",
+                              items:
+                                  _warehouses.map((w) => w['name']!).toList(),
                               icon: Ionicons.business_outline,
+                              onSelected: (name) {
+                                final selected = _warehouses.firstWhere(
+                                    (w) => w['name'] == name,
+                                    orElse: () => {'id': '', 'name': ''});
+                                if (selected['id']!.isNotEmpty) {
+                                  _selectedWarehouseId = selected['id'];
+                                }
+                              },
                             ),
                           ],
                         ),
@@ -749,6 +982,7 @@ class _EditProductScreenState extends State<EditProductScreen> {
     required String label,
     required List<String> items,
     required IconData icon,
+    Function(String)? onSelected,
   }) {
     return TextFormField(
       controller: controller,
@@ -762,6 +996,7 @@ class _EditProductScreenState extends State<EditProductScreen> {
           icon: const Icon(Icons.arrow_drop_down_circle, color: Colors.blue),
           onSelected: (String value) {
             controller.text = value;
+            if (onSelected != null) onSelected(value);
           },
           itemBuilder: (BuildContext context) {
             return items.isEmpty
@@ -778,6 +1013,9 @@ class _EditProductScreenState extends State<EditProductScreen> {
           },
         ),
       ),
+      onChanged: (val) {
+        if (onSelected != null) onSelected(val);
+      },
     );
   }
 

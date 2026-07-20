@@ -1,5 +1,5 @@
 // lib/services/activity_logger_service.dart
-// --- FULLY CORRECTED ---
+// --- FULLY CORRECTED WITH LOCATION TAGGING ---
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:hantikaab/app/auth/authprovider.dart';
@@ -8,25 +8,22 @@ import 'package:hantikaab/app/auth/authprovider.dart';
 /// This ensures all logs are consistent and managed from one place.
 class ActivityLoggerService {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
-  // --- ADDED: Reference to AuthProvider ---
   final AppAuthProvider _authProvider;
 
-  // --- MODIFIED: Constructor now requires AppAuthProvider ---
   ActivityLoggerService(this._authProvider);
 
   /// Logs a specific action to the 'activities' collection in Firestore.
   ///
   /// - [description]: A clear description of the action (e.g., "Added new product: Laptop").
   Future<void> log(String description) async {
-    // --- MODIFIED: Get user data directly from the provider ---
     final String? storeId = _authProvider.storeId;
     final String? userId = _authProvider.user?.uid;
-
-    // --- THIS IS THE FIX ---
-    // Your AppUser model uses 'name', not 'displayName'
     final String? userName =
         _authProvider.user?.name ?? _authProvider.user?.email;
-    // --- END OF FIX ---
+
+    // 🔥 LOCATION TAGGING: Get the user's assigned warehouse/branch
+    // Defaults to 'all' if the user is a global Admin
+    final String branchId = _authProvider.user?.assignedBranchId ?? 'all';
 
     // Prevent logging if essential information is missing.
     if (storeId == null ||
@@ -34,7 +31,7 @@ class ActivityLoggerService {
         storeId.isEmpty ||
         userId.isEmpty) {
       print(
-          "ActivityLoggerService: Canceled logging due to missing storeId or userId (User may not be fully logged in yet).");
+          "ActivityLoggerService: Canceled logging due to missing storeId or userId.");
       return;
     }
 
@@ -43,13 +40,14 @@ class ActivityLoggerService {
         'storeId': storeId,
         'userId': userId,
         'userName': userName ?? 'Unknown User',
+        'branchId':
+            branchId, // 🔥 PARITY FIX: Allows Web Portal to filter logs by location
         'description': description,
-        'timestamp':
-            FieldValue.serverTimestamp(), // Use server time for accuracy
+        'timestamp': FieldValue.serverTimestamp(),
       });
-      print("ActivityLoggerService: Logged '$description'");
+      print(
+          "ActivityLoggerService: Logged '$description' for branch '$branchId'");
     } catch (e) {
-      // Log any errors to the console for debugging.
       print("Error logging activity: $e");
     }
   }

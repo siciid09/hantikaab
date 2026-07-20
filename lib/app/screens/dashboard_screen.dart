@@ -6,6 +6,7 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/providers/brach.dart';
 import 'package:hantikaab/app/screens/settings.dart' show StoreSettings;
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -51,6 +52,8 @@ class _DashboardScreenState extends State<DashboardScreen>
   String _selectedCurrency = 'USD';
   StoreSettings _storeSettings = StoreSettings();
   bool _dataInitialized = false;
+  String _activeBranchId =
+      'UNKNOWN'; // 🔥 ADDED: Tracks when the dropdown changes
 
   // Guide State
   bool _showGuideOverlay = false;
@@ -131,14 +134,27 @@ class _DashboardScreenState extends State<DashboardScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_dataInitialized) {
-      final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
-      _storeId = authProvider.storeId ?? '';
-      _apiService = Provider.of<ApiService>(context, listen: false);
-      _settingsStream = _apiService.getSettingsStream();
-      _setInitialDateFilter();
-      _fetchData();
-      _dataInitialized = true;
+
+    final authProvider = Provider.of<AppAuthProvider>(context, listen: false);
+    _storeId = authProvider.storeId ?? '';
+    _apiService = Provider.of<ApiService>(context, listen: false);
+
+    // 🔥 1. SILENTLY LISTEN TO THE BRANCH PROVIDER
+    final branchProv = Provider.of<BranchProvider>(context);
+    final currentBranchId = branchProv.currentBranch?.id ?? 'all';
+
+    // 🔥 2. IF FIRST LOAD -OR- IF THE BRANCH WAS CHANGED IN THE DROPDOWN:
+    if (!_dataInitialized || _activeBranchId != currentBranchId) {
+      _activeBranchId = currentBranchId; // Update tracking ID
+
+      if (!_dataInitialized) {
+        _settingsStream = _apiService.getSettingsStream();
+        _setInitialDateFilter();
+        _dataInitialized = true;
+      }
+
+      // 🔥 3. FORCE ONLY THE DASHBOARD DATA TO REFETCH SMOOTHLY
+      Future.microtask(() => _fetchData());
     }
   }
 
@@ -162,6 +178,7 @@ class _DashboardScreenState extends State<DashboardScreen>
         _startDate,
         _endDate,
         _selectedCurrency,
+        branchId: _activeBranchId, // 🔥 FIX: Pass the active branch ID here!
       );
     });
   }
@@ -217,6 +234,8 @@ class _DashboardScreenState extends State<DashboardScreen>
           currency: _selectedCurrency,
           startDate: _startDate,
           endDate: _endDate,
+          branchId:
+              _activeBranchId, // 🔥 FIX: Pass it down to the detail screen
         ),
       ),
     );
@@ -308,6 +327,11 @@ class _DashboardScreenState extends State<DashboardScreen>
     final scaffoldBg =
         isDarkMode ? const Color(0xFF121212) : const Color(0xFFF7F8FC);
 
+    // 🔥 ROLE-BASED UI GATING: Fetch user role securely
+    final authProvider = Provider.of<AppAuthProvider>(context);
+    final userRole = authProvider.user?.role ?? 'user';
+    final isAdminOrManager = userRole == 'admin' || userRole == 'manager';
+
     return StreamBuilder<StoreSettings>(
       stream: _settingsStream,
       builder: (context, settingsSnapshot) {
@@ -347,6 +371,8 @@ class _DashboardScreenState extends State<DashboardScreen>
                   child: RefreshIndicator(
                     onRefresh: _handleRefresh,
                     child: FutureBuilder<DashboardPageData>(
+                      // 🔥 FIX: Forces the FutureBuilder to destroy old data and rebuild fresh when branch changes
+                      key: ValueKey(_activeBranchId),
                       future: _pageDataFuture,
                       builder: (context, snapshot) {
                         // --- 1. FULL PAGE SKELETON (No Spinner) ---
@@ -415,6 +441,8 @@ class _DashboardScreenState extends State<DashboardScreen>
                               isDarkMode: isDarkMode,
                               isLoading: false,
                               summary: summary,
+                              isAdminOrManager:
+                                  isAdminOrManager, // 🔥 Passed gating flag
                             ),
                             _buildFilterBar(mainColor, isDarkMode),
                             Padding(
@@ -426,14 +454,20 @@ class _DashboardScreenState extends State<DashboardScreen>
                                       title: "Xaalada Bakhaarka",
                                       isDarkMode: isDarkMode),
                                   const SizedBox(height: 16),
-                                  _buildKpiGrid(summary, mainColor, isDarkMode),
+                                  _buildKpiGrid(summary, mainColor, isDarkMode,
+                                      isAdminOrManager), // 🔥 Passed gating flag
                                   const SizedBox(height: 24),
-                                  _SectionHeader(
-                                      title: "Accounts",
-                                      isDarkMode: isDarkMode),
-                                  const SizedBox(height: 16),
-                                  _buildAccountCards(summary, isDarkMode),
-                                  const SizedBox(height: 24),
+
+                                  // 🔥 SECURE UI GATING: Only Admins/Managers see exact Accounts
+                                  if (isAdminOrManager) ...[
+                                    _SectionHeader(
+                                        title: "Accounts",
+                                        isDarkMode: isDarkMode),
+                                    const SizedBox(height: 16),
+                                    _buildAccountCards(summary, isDarkMode),
+                                    const SizedBox(height: 24),
+                                  ],
+
                                   _SectionHeader(
                                       title: "Warbixin & Digniino",
                                       isDarkMode: isDarkMode),
@@ -441,18 +475,24 @@ class _DashboardScreenState extends State<DashboardScreen>
                                   _SmartAlertsSection(
                                       summary: summary, isDarkMode: isDarkMode),
                                   const SizedBox(height: 24),
-                                  _SectionHeader(
-                                      title: "Analytics",
-                                      isDarkMode: isDarkMode),
-                                  const SizedBox(height: 16),
-                                  _AnalyticsCharts(
-                                    isDarkMode: isDarkMode,
-                                    mainColor: mainColor,
-                                    incomeExpenseTrend:
-                                        summary.incomeExpenseTrend,
-                                    expenseBreakdown: summary.expenseBreakdown,
-                                  ),
-                                  const SizedBox(height: 24),
+
+                                  // 🔥 SECURE UI GATING: Only Admins/Managers see Analytics
+                                  if (isAdminOrManager) ...[
+                                    _SectionHeader(
+                                        title: "Analytics",
+                                        isDarkMode: isDarkMode),
+                                    const SizedBox(height: 16),
+                                    _AnalyticsCharts(
+                                      isDarkMode: isDarkMode,
+                                      mainColor: mainColor,
+                                      incomeExpenseTrend:
+                                          summary.incomeExpenseTrend,
+                                      expenseBreakdown:
+                                          summary.expenseBreakdown,
+                                    ),
+                                    const SizedBox(height: 24),
+                                  ],
+
                                   _SectionHeader(
                                       title: "Hawlaha Degdega ah",
                                       isDarkMode: isDarkMode),
@@ -475,7 +515,8 @@ class _DashboardScreenState extends State<DashboardScreen>
                                       title: "Top Performing Products",
                                       isDarkMode: isDarkMode),
                                   const SizedBox(height: 12),
-                                  _buildTopProductsSection(summary, isDarkMode),
+                                  _buildTopProductsSection(
+                                      summary, isDarkMode, _selectedCurrency),
                                   const SizedBox(height: 24),
                                   _SectionHeader(
                                       title:
@@ -483,14 +524,20 @@ class _DashboardScreenState extends State<DashboardScreen>
                                       isDarkMode: isDarkMode),
                                   const SizedBox(height: 12),
                                   _buildTopCustomersSection(
-                                      summary, isDarkMode),
+                                      summary, isDarkMode, _selectedCurrency),
                                   const SizedBox(height: 24),
-                                  _SectionHeader(
-                                      title: "Operating Efficiency",
-                                      isDarkMode: isDarkMode),
-                                  const SizedBox(height: 12),
-                                  _buildDynamicEfficiency(summary, isDarkMode),
-                                  const SizedBox(height: 24),
+
+                                  // 🔥 SECURE UI GATING: Only Admins/Managers see Profit Margins
+                                  if (isAdminOrManager) ...[
+                                    _SectionHeader(
+                                        title: "Operating Efficiency",
+                                        isDarkMode: isDarkMode),
+                                    const SizedBox(height: 12),
+                                    _buildDynamicEfficiency(
+                                        summary, isDarkMode),
+                                    const SizedBox(height: 24),
+                                  ],
+
                                   _SectionHeader(
                                       title: "Dhaqdhaqaaqyadii Ugu Dambeeyay",
                                       isDarkMode: isDarkMode),
@@ -502,12 +549,18 @@ class _DashboardScreenState extends State<DashboardScreen>
                                     isDarkMode: isDarkMode,
                                   ),
                                   const SizedBox(height: 30),
-                                  _SectionHeader(
-                                      title: "Financial Health Overview",
-                                      isDarkMode: isDarkMode),
-                                  const SizedBox(height: 12),
-                                  _buildFinancialHealthBar(summary, isDarkMode),
-                                  const SizedBox(height: 24),
+
+                                  // 🔥 SECURE UI GATING: Only Admins/Managers see Financial Health
+                                  if (isAdminOrManager) ...[
+                                    _SectionHeader(
+                                        title: "Financial Health Overview",
+                                        isDarkMode: isDarkMode),
+                                    const SizedBox(height: 12),
+                                    _buildFinancialHealthBar(
+                                        summary, isDarkMode),
+                                    const SizedBox(height: 24),
+                                  ],
+
                                   _SectionHeader(
                                       title: "Average Sale Value (AOV)",
                                       isDarkMode: isDarkMode),
@@ -633,7 +686,9 @@ class _DashboardScreenState extends State<DashboardScreen>
   Widget _buildHeader(Color headerColor,
       {required bool isDarkMode,
       required bool isLoading,
-      DashboardSummary? summary}) {
+      DashboardSummary? summary,
+      bool isAdminOrManager = false}) {
+    // 🔥 ADDED THE MISSING PARAMETER HERE
     final topPadding = MediaQuery.of(context).padding.top;
 
     return Container(
@@ -686,13 +741,14 @@ class _DashboardScreenState extends State<DashboardScreen>
             ],
           ),
           const SizedBox(height: 4),
-          _HeaderBalanceDisplay(
-            isLoading: isLoading,
-            summary: summary,
-            getCurrencyPrefix: _getCurrencyPrefix,
-            formatNumber: _formatNumber,
-            selectedCurrency: _selectedCurrency,
-          ),
+          if (isAdminOrManager) // 🔥 USE IT TO HIDE THE BALANCE FROM STAFF
+            _HeaderBalanceDisplay(
+              isLoading: isLoading,
+              summary: summary,
+              getCurrencyPrefix: _getCurrencyPrefix,
+              formatNumber: _formatNumber,
+              selectedCurrency: _selectedCurrency,
+            ),
           const SizedBox(height: 12),
           Row(
             crossAxisAlignment: CrossAxisAlignment.center,
@@ -724,7 +780,8 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   // TOP PRODUCTS (Dark Mode Ready)
-  Widget _buildTopProductsSection(DashboardSummary summary, bool isDarkMode) {
+  Widget _buildTopProductsSection(
+      DashboardSummary summary, bool isDarkMode, String selectedCurrency) {
     final Map<String, double> productRevenue = {};
     final Map<String, int> productCount = {};
     final Color cardColor = isDarkMode ? const Color(0xFF1E1E1E) : Colors.white;
@@ -824,7 +881,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                 ),
               ),
               Text(
-                "\$${_formatNumber(revenue)}",
+                "${_getCurrencyPrefix(selectedCurrency)}${_formatNumber(revenue)}",
                 style: GoogleFonts.poppins(
                     fontWeight: FontWeight.bold, color: Colors.green),
               ),
@@ -836,7 +893,8 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   // TOP CUSTOMERS (Dark Mode Ready)
-  Widget _buildTopCustomersSection(DashboardSummary summary, bool isDarkMode) {
+  Widget _buildTopCustomersSection(
+      DashboardSummary summary, bool isDarkMode, String selectedCurrency) {
     final Map<String, double> customerSpending = {};
     final Color cardColor = isDarkMode ? const Color(0xFF1E1E1E) : Colors.white;
     final Color textColor = isDarkMode ? Colors.white : Colors.black;
@@ -900,7 +958,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                           fontWeight: FontWeight.w500, color: textColor)),
                 ),
                 Text(
-                  "\$${_formatNumber(total)}",
+                  "${_getCurrencyPrefix(selectedCurrency)}${_formatNumber(total)}",
                   style: GoogleFonts.poppins(
                       fontWeight: FontWeight.bold,
                       color: isDarkMode
@@ -978,11 +1036,12 @@ class _DashboardScreenState extends State<DashboardScreen>
               height: 12,
               child: Row(
                 children: [
+                  // Added .clamp(1, 99) to prevent flex: 0 rendering crashes
                   Expanded(
-                      flex: (incomePct * 100).toInt(),
+                      flex: (incomePct * 100).clamp(1, 99).toInt(),
                       child: Container(color: Colors.green)),
                   Expanded(
-                      flex: ((1 - incomePct) * 100).toInt(),
+                      flex: ((1 - incomePct) * 100).clamp(1, 99).toInt(),
                       child: Container(color: Colors.red)),
                 ],
               ),
@@ -1352,9 +1411,12 @@ class _DashboardScreenState extends State<DashboardScreen>
     );
   }
 
-  Widget _buildKpiGrid(
-      DashboardSummary summary, Color mainColor, bool isDarkMode) {
+  // 🔥 SECURE UI GATING: Only Admins/Managers see Expenses and Profit
+  Widget _buildKpiGrid(DashboardSummary summary, Color mainColor,
+      bool isDarkMode, bool isAdminOrManager) {
     final profit = summary.netProfit;
+
+    // We dynamically build the list based on the user's role
     final List<Metric> dynamicMetrics = [
       Metric(
           "Dakhliga",
@@ -1362,22 +1424,30 @@ class _DashboardScreenState extends State<DashboardScreen>
           Ionicons.arrow_up_circle,
           Colors.green,
           type: 'income'),
-      Metric(
-          "Kharashka",
-          "${_getCurrencyPrefix(_selectedCurrency)}${_formatNumber(summary.totalExpenses)}",
-          Ionicons.arrow_down_circle,
-          Colors.red,
-          type: 'expense'),
-      Metric(
-          "Faa'iido",
-          "${_getCurrencyPrefix(_selectedCurrency)}${_formatNumber(profit)}",
-          Ionicons.wallet_outline,
-          profit >= 0 ? mainColor : Colors.red,
-          type: 'profit'),
-      Metric("Alaabta Yar", "${summary.lowStockCount} Shay",
-          Ionicons.cube_outline, Colors.orange,
-          type: 'product'),
     ];
+
+    // If they are an admin or manager, add the sensitive financial cards
+    if (isAdminOrManager) {
+      dynamicMetrics.addAll([
+        Metric(
+            "Kharashka",
+            "${_getCurrencyPrefix(_selectedCurrency)}${_formatNumber(summary.totalExpenses)}",
+            Ionicons.arrow_down_circle,
+            Colors.red,
+            type: 'expense'),
+        Metric(
+            "Faa'iido",
+            "${_getCurrencyPrefix(_selectedCurrency)}${_formatNumber(profit)}",
+            Ionicons.wallet_outline,
+            profit >= 0 ? mainColor : Colors.red,
+            type: 'profit'),
+      ]);
+    }
+
+    // Always add the low stock alert at the end
+    dynamicMetrics.add(Metric("Alaabta Yar", "${summary.lowStockCount} Shay",
+        Ionicons.cube_outline, Colors.orange,
+        type: 'product'));
 
     return GridView.builder(
       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
@@ -1393,8 +1463,9 @@ class _DashboardScreenState extends State<DashboardScreen>
         final metric = dynamicMetrics[index];
         return InkWell(
           onTap: () {
-            if (metric.type != null)
+            if (metric.type != null) {
               _navigateToDetailList(metric.type!, metric.title);
+            }
           },
           borderRadius: BorderRadius.circular(20),
           child: _MetricCard(metric: metric, isDarkMode: isDarkMode),
@@ -2125,6 +2196,7 @@ class DetailedListScreen extends StatefulWidget {
   final String currency;
   final DateTime startDate;
   final DateTime endDate;
+  final String branchId; // 🔥 ADD THIS LINE
 
   const DetailedListScreen(
       {super.key,
@@ -2133,7 +2205,8 @@ class DetailedListScreen extends StatefulWidget {
       required this.apiService,
       required this.currency,
       required this.startDate,
-      required this.endDate});
+      required this.endDate,
+      required this.branchId}); // 🔥 ADD THIS LINE
 
   @override
   State<DetailedListScreen> createState() => _DetailedListScreenState();
@@ -2152,34 +2225,41 @@ class _DetailedListScreenState extends State<DetailedListScreen> {
     _fetchItems();
   }
 
+  // 🔥 ADDED: Resets the page and refreshes data
+  Future<void> _handleRefresh() async {
+    setState(() {
+      _page = 1;
+      _isLoading = true;
+    });
+    await _fetchItems();
+  }
+
   Future<void> _fetchItems() async {
     try {
+      List<dynamic> fetchedData = [];
+
       if (widget.type == 'product') {
-        // Placeholder
-      } else {
-        if (widget.type == 'income') {
-          final data = await widget.apiService.getFinanceIncomeData(
-              widget.startDate, widget.endDate, widget.currency,
-              limit: _limit * _page);
-          if (mounted) {
-            setState(() {
-              _items = data.recentIncomes;
-              _isLoading = false;
-              _hasMore = false;
-            });
-          }
-        } else if (widget.type == 'expense') {
-          final data = await widget.apiService.getFinanceExpensesData(
-              widget.startDate, widget.endDate, widget.currency,
-              limit: _limit * _page);
-          if (mounted) {
-            setState(() {
-              _items = data.recentExpenses;
-              _isLoading = false;
-              _hasMore = false;
-            });
-          }
-        }
+        fetchedData = [];
+      } else if (widget.type == 'income') {
+        final data = await widget.apiService.getFinanceIncomeData(
+            widget.startDate, widget.endDate, widget.currency,
+            limit: _limit * _page,
+            branchId: widget.branchId); // 🔥 ADDED BRANCH ID
+        fetchedData = data.recentIncomes;
+      } else if (widget.type == 'expense') {
+        final data = await widget.apiService.getFinanceExpensesData(
+            widget.startDate, widget.endDate, widget.currency,
+            limit: _limit * _page,
+            branchId: widget.branchId); // 🔥 ADDED BRANCH ID
+        fetchedData = data.recentExpenses;
+      }
+
+      if (mounted) {
+        setState(() {
+          _items = fetchedData;
+          _isLoading = false;
+          _hasMore = fetchedData.length >= (_limit * _page);
+        });
       }
     } catch (e) {
       if (mounted) setState(() => _isLoading = false);
@@ -2190,40 +2270,52 @@ class _DetailedListScreenState extends State<DetailedListScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: Text(widget.title)),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : _items.isEmpty
-              ? const Center(child: Text("No data available"))
-              : ListView.separated(
-                  itemCount: _items.length + (_hasMore ? 1 : 0),
-                  separatorBuilder: (_, __) => const Divider(),
-                  itemBuilder: (context, index) {
-                    if (index == _items.length) {
-                      return TextButton(
-                          onPressed: () {
-                            setState(() {
-                              _page++;
-                              _isLoading = true;
-                            });
-                            _fetchItems();
-                          },
-                          child: const Text("Load More"));
-                    }
-                    final item = _items[index];
-                    return ListTile(
-                      title: Text(item.description ?? "N/A"),
-                      subtitle: Text(DateFormat('dd MMM yyyy')
-                          .format(item.createdAt.toDate())),
-                      trailing: Text(
-                          "${widget.currency} ${item.amount.toStringAsFixed(2)}",
-                          style: GoogleFonts.poppins(
-                              fontWeight: FontWeight.bold,
-                              color: widget.type == 'income'
-                                  ? Colors.green
-                                  : Colors.red)),
-                    );
-                  },
-                ),
-    );
+      body: RefreshIndicator(
+        onRefresh: _handleRefresh,
+        child: _isLoading && _page == 1 // Only show main loader on first load
+            ? const Center(child: CircularProgressIndicator())
+            : _items.isEmpty
+                ? ListView(
+                    // 🔥 FIX: Using ListView so it can still be swiped when empty
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    children: const [
+                      SizedBox(height: 200),
+                      Center(child: Text("No data available")),
+                    ],
+                  )
+                : ListView.separated(
+                    physics:
+                        const AlwaysScrollableScrollPhysics(), // 🔥 Allows swiping to refresh
+                    itemCount: _items.length + (_hasMore ? 1 : 0),
+                    separatorBuilder: (_, __) => const Divider(),
+                    itemBuilder: (context, index) {
+                      if (index == _items.length) {
+                        return TextButton(
+                            onPressed: () {
+                              setState(() {
+                                _page++;
+                                _isLoading = true;
+                              });
+                              _fetchItems();
+                            },
+                            child: const Text("Load More"));
+                      }
+                      final item = _items[index];
+                      return ListTile(
+                        title: Text(item.description ?? "N/A"),
+                        subtitle: Text(DateFormat('dd MMM yyyy')
+                            .format(item.createdAt.toDate())),
+                        trailing: Text(
+                            "${widget.currency} ${item.amount.toStringAsFixed(2)}",
+                            style: GoogleFonts.poppins(
+                                fontWeight: FontWeight.bold,
+                                color: widget.type == 'income'
+                                    ? Colors.green
+                                    : Colors.red)),
+                      );
+                    },
+                  ),
+      ), // 🔥 FIX: This closes the RefreshIndicator
+    ); // This closes the Scaffold
   }
 }

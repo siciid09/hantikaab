@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Marketplace Data Explorer</title>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f0f2f5; padding: 30px; color: #1a1a1b; }
+        .card { background: white; padding: 25px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); max-width: 1100px; margin: 0 auto; }
+        h1 { border-bottom: 2px solid #eee; padding-bottom: 10px; color: #2563eb; }
+        
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-top: 20px; }
+        .panel { border: 1px solid #e5e7eb; border-radius: 8px; padding: 15px; height: 600px; overflow-y: auto; }
+        h3 { margin-top: 0; background: #f8fafc; padding: 10px; border-radius: 4px; font-size: 14px; text-transform: uppercase; letter-spacing: 1px; }
+
+        /* Tree Styles */
+        ul { list-style: none; padding-left: 20px; }
+        li { margin: 8px 0; position: relative; }
+        li::before { content: "—"; position: absolute; left: -15px; color: #cbd5e1; }
+        .lvl-0 { font-weight: bold; color: #1e293b; font-size: 1.1em; border-bottom: 1px solid #f1f5f9; padding-bottom: 5px; margin-top: 15px; }
+        .lvl-0::before { content: "📦"; left: -25px; }
+        .lang-so { color: #059669; font-style: italic; font-size: 0.9em; margin-left: 10px; }
+        
+        /* JSON Styles */
+        pre { background: #1e293b; color: #38bdf8; padding: 15px; border-radius: 6px; font-size: 12px; margin: 0; }
+        
+        button { background: #2563eb; color: white; border: none; padding: 10px 20px; border-radius: 6px; cursor: pointer; font-weight: 600; }
+        button:hover { background: #1d4ed8; }
+    </style>
+</head>
+<body>
+
+<div class="card">
+    <h1>Marketplace Structure Explorer</h1>
+    <button id="fetchBtn">Load & Reconstruct Everything</button>
+
+    <div class="grid">
+        <div class="panel">
+            <h3>Visual Category Tree</h3>
+            <div id="visualOutput"><em>Click button to load...</em></div>
+        </div>
+
+        <div class="panel">
+            <h3>Raw JSON Export</h3>
+            <pre id="jsonOutput">// Data will appear here...</pre>
+        </div>
+    </div>
+</div>
+
+<script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+    import { getFirestore, collection, getDocs, query, orderBy } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+
+    // 1. YOUR CONFIG
+    const firebaseConfig = {
+         apiKey: 'AIzaSyBMlzobJgEeBnALhdIZKnKyxEXpvmEpxKY',
+    appId: '1:740559619941:web:a437dfa91f35cf7eac038c',
+    messagingSenderId: '740559619941',
+    projectId: 'hantikaab-app-ef9c7',
+    authDomain: 'hantikaab-app-ef9c7.firebaseapp.com',
+    storageBucket: 'hantikaab-app-ef9c7.firebasestorage.app',
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const db = getFirestore(app);
+
+    document.getElementById('fetchBtn').onclick = async () => {
+        const visual = document.getElementById('visualOutput');
+        const jsonPre = document.getElementById('jsonOutput');
+        visual.innerHTML = "Fetching...";
+
+        try {
+            // Fetch all categories sorted by level to ensure parents are loaded first
+            const q = query(collection(db, "categories"), orderBy("level", "asc"));
+            const snap = await getDocs(q);
+            
+            let flatData = [];
+            snap.forEach(doc => flatData.push({ ...doc.data(), children: [] }));
+
+            // RECONSTRUCTION LOGIC
+            const tree = [];
+            const lookup = {};
+
+            flatData.forEach(item => {
+                lookup[item.id] = item;
+            });
+
+            flatData.forEach(item => {
+                if (item.parentId === null || !lookup[item.parentId]) {
+                    tree.push(item);
+                } else {
+                    lookup[item.parentId].children.push(item);
+                }
+            });
+
+            // OUTPUT 1: RAW JSON
+            jsonPre.textContent = JSON.stringify(tree, null, 2);
+
+            // OUTPUT 2: VISUAL TREE
+            visual.innerHTML = "";
+            visual.appendChild(generateList(tree));
+
+        } catch (err) {
+            visual.innerHTML = `<span style="color:red">Error: ${err.message}</span>`;
+            console.error(err);
+        }
+    };
+
+    function generateList(nodes) {
+        const ul = document.createElement('ul');
+        nodes.forEach(node => {
+            const li = document.createElement('li');
+            li.className = `lvl-${node.level}`;
+            li.innerHTML = `
+                <span class="name-en">${node.name.en}</span>
+                <span class="lang-so">${node.name.so}</span>
+                <small style="color:#94a3b8; margin-left:10px;">ID: ${node.id}</small>
+            `;
+            
+            if (node.children && node.children.length > 0) {
+                li.appendChild(generateList(node.children));
+            }
+            ul.appendChild(li);
+        });
+        return ul;
+    }
+</script>
+
+</body>
+</html>

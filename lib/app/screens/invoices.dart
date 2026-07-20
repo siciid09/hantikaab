@@ -16,7 +16,10 @@ import 'package:printing/printing.dart';
 import 'package:file_saver/file_saver.dart';
 import 'package:hantikaab/app/widgets/api_error_widget.dart';
 import 'package:hantikaab/helpers/localization_helper.dart';
-
+import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/providers/brach.dart'; // 🔥 ADDED: For Localized View
+import 'package:hantikaab/app/screens/settings.dart';
+import 'package:hantikaab/app/services/api_service.dart';
 // --- Local PDF Generation Import ---
 import 'package:hantikaab/app/services/pdf/pdf_templates.dart';
 
@@ -78,6 +81,7 @@ class _InvoiceScreenState extends State<InvoiceScreen>
 
   // --- Loading States ---
   bool _isLoadingPage = true; // Shows Skeleton
+  String _currentBranchId = ''; // 🔥 ADDED: Track active location
 
   @override
   void initState() {
@@ -88,8 +92,14 @@ class _InvoiceScreenState extends State<InvoiceScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _apiService = Provider.of<ApiService>(context, listen: false);
+
+    // 🔥 ISOLATED HISTORY: Listen to active branch!
+    final activeBranchId =
+        Provider.of<BranchProvider>(context).currentBranch?.id ?? 'all';
+
     if (_isInit) {
-      _apiService = Provider.of<ApiService>(context, listen: false);
+      _currentBranchId = activeBranchId;
 
       // Initial load for UI (Language/Currency) and Caching for PDF
       _fetchSettingsAndDetails();
@@ -105,6 +115,13 @@ class _InvoiceScreenState extends State<InvoiceScreen>
       _addSearchController
           .addListener(() => _onFilterChanged(isInvoiceList: false));
       _isInit = false;
+    } else if (_currentBranchId != activeBranchId) {
+      // 🔥 FIX: Refresh instantly safely without causing "setState during build" errors
+      _currentBranchId = activeBranchId;
+      Future.microtask(() {
+        _fetchInvoiceList(page: 1, isRefresh: true);
+        if (_isAddingNewInvoice) _fetchAddList(page: 1);
+      });
     }
   }
 
@@ -172,6 +189,7 @@ class _InvoiceScreenState extends State<InvoiceScreen>
         searchQuery: _listSearchController.text,
         status: 'all', // ALWAYS fetch all, filter locally
         userId: filterUserId,
+        branchId: _currentBranchId, // 🔥 ISOLATED INVOICE HISTORY
       );
 
       if (mounted) {
@@ -226,6 +244,7 @@ class _InvoiceScreenState extends State<InvoiceScreen>
         searchQuery: _addSearchController.text,
         status: 'all',
         userId: userId,
+        branchId: _currentBranchId, // 🔥 ISOLATED ADD LIST
       );
     });
   }
@@ -356,6 +375,8 @@ class _InvoiceScreenState extends State<InvoiceScreen>
         ),
         Expanded(
           child: FutureBuilder<SalesPageData>(
+            // 🔥 FIX: Forces UI to wipe old data on branch switch
+            key: ValueKey(_currentBranchId),
             future: _salesListData,
             builder: (context, snapshot) {
               if (snapshot.connectionState == ConnectionState.waiting &&

@@ -23,6 +23,10 @@ import 'package:hantikaab/app/services/api_service.dart';
 import 'package:hantikaab/app/screens/models/datamodel.dart';
 import 'package:hantikaab/app/screens/settings.dart' show StoreSettings;
 import 'package:hantikaab/app/services/pdf/pdf_templates.dart';
+// --- INTERNAL IMPORTS ---
+import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/providers/brach.dart'; // 🔥 THIS FIXES THE ERROR
+import 'package:hantikaab/app/pages/adddebit.dart';
 
 class DebitsScreen extends StatefulWidget {
   const DebitsScreen({super.key});
@@ -42,6 +46,7 @@ class _DebitsScreenState extends State<DebitsScreen>
   StoreSettings _storeSettings = StoreSettings();
   Map<String, dynamic> _storeDetails = {};
   bool _dataInitialized = false;
+  String _currentBranchId = ''; // 🔥 ADDED: Track active location
 
   // --- FILTERS ---
   String _selectedCurrency = 'USD';
@@ -149,13 +154,23 @@ class _DebitsScreenState extends State<DebitsScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _apiService = Provider.of<ApiService>(context, listen: false);
+
+    // 🔥 ISOLATED LEDGER: Listen to the active branch!
+    final activeBranchId =
+        Provider.of<BranchProvider>(context).currentBranch?.id ?? 'all';
+
     if (!_dataInitialized) {
-      _apiService = Provider.of<ApiService>(context, listen: false);
+      _currentBranchId = activeBranchId;
       _authProvider = Provider.of<AppAuthProvider>(context, listen: false);
       _settingsStream = _apiService.getSettingsStream();
       _fetchStoreDetails();
       _fetchData();
       _dataInitialized = true;
+    } else if (_currentBranchId != activeBranchId) {
+      // 🔥 FIX: Refresh instantly safely without causing "setState during build" errors
+      _currentBranchId = activeBranchId;
+      Future.microtask(() => _handleRefresh());
     }
   }
 
@@ -187,6 +202,7 @@ class _DebitsScreenState extends State<DebitsScreen>
         searchQuery: _searchQuery,
         page: _currentPage,
         limit: _limit,
+        branchId: _currentBranchId, // 🔥 ISOLATED LEDGER
       );
 
       if (mounted) {
@@ -1218,6 +1234,7 @@ class _DebitsScreenState extends State<DebitsScreen>
         statusFilter: status,
         page: 1,
         limit: 1000,
+        branchId: _currentBranchId, // 🔥 ISOLATED LEDGER
       );
 
       final List<Map<String, dynamic>> reportData = data.debtRecords.map((d) {
@@ -1271,6 +1288,7 @@ class _DebitsScreenState extends State<DebitsScreen>
         builder: (context) => BulkDeleteScreen(
           apiService: _apiService,
           currency: _selectedCurrency,
+          branchId: _currentBranchId, // 🔥 ADDED
           onDeleted: () {
             _handleRefresh();
           },
@@ -1600,11 +1618,13 @@ class _CircleIconBtn extends StatelessWidget {
 class BulkDeleteScreen extends StatefulWidget {
   final ApiService apiService;
   final String currency;
+  final String branchId; // 🔥 ADDED
   final VoidCallback onDeleted;
   const BulkDeleteScreen(
       {super.key,
       required this.apiService,
       required this.currency,
+      required this.branchId, // 🔥 ADDED
       required this.onDeleted});
   @override
   State<BulkDeleteScreen> createState() => _BulkDeleteScreenState();
@@ -1625,12 +1645,14 @@ class _BulkDeleteScreenState extends State<BulkDeleteScreen> {
   Future<void> _load() async {
     try {
       final data = await widget.apiService.getDebtsPageData(
-          currency: widget.currency,
-          startDate: DateTime(2020),
-          endDate: DateTime.now(),
-          page: 1,
-          limit: 100,
-          statusFilter: 'all');
+        currency: widget.currency,
+        startDate: DateTime(2020),
+        endDate: DateTime.now(),
+        page: 1,
+        limit: 100,
+        statusFilter: 'all',
+        branchId: widget.branchId, // 🔥 ISOLATED LEDGER
+      );
       setState(() {
         _debts = data.debtRecords;
         _isLoading = false;

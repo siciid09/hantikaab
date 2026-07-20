@@ -56,20 +56,17 @@ class _AboutScreenState extends State<AboutScreen> {
     }
   }
 
-  // 🛡️ THE FIX: Bulletproof Synchronous Check + Async Listener
+  // 🔥 FIX: OPTIMISTIC UI (Instant Load)
   Future<void> _initializeProfile() async {
     User? immediateUser = FirebaseAuth.instance.currentUser;
 
-    if (immediateUser == null) {
-      if (mounted) {
-        setState(() {
-          currentUser = null;
-          isLoading = false;
-        });
-      }
-    } else {
-      setState(() => currentUser = immediateUser);
-      await _fetchUserData(immediateUser.uid);
+    setState(() {
+      currentUser = immediateUser;
+      isLoading = false; // ⚡ Unlock UI instantly! No spinning circle.
+    });
+
+    if (immediateUser != null) {
+      _fetchUserData(immediateUser.uid); // Fetch silently in background
     }
 
     FirebaseAuth.instance.authStateChanges().listen((User? streamUser) async {
@@ -229,7 +226,9 @@ class _AboutScreenState extends State<AboutScreen> {
                     ),
                     if (!isGuest) // NEW: Edit Profile Button
                       GestureDetector(
-                        onTap: () => _navigateTo(const EditProfileScreen()),
+                        // 🔥 FIX: Pass the cached data so the edit screen opens instantly pre-filled
+                        onTap: () => _navigateTo(
+                            EditProfileScreen(initialData: userData)),
                         child: Container(
                           padding: const EdgeInsets.all(6),
                           decoration: const BoxDecoration(
@@ -1224,7 +1223,9 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 // 📝 6. NEW: EDIT PROFILE SCREEN (Firestore Update)
 // ============================================================================
 class EditProfileScreen extends StatefulWidget {
-  const EditProfileScreen({super.key});
+  final Map<String, dynamic>? initialData; // 🔥 FIX: Accept cached data
+
+  const EditProfileScreen({super.key, this.initialData});
   @override
   State<EditProfileScreen> createState() => _EditProfileScreenState();
 }
@@ -1237,18 +1238,29 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   @override
   void initState() {
     super.initState();
-    _loadCurrentData();
+    // 🔥 FIX: Instantly populate fields from cached data (No empty fields!)
+    if (widget.initialData != null) {
+      _nameController.text = widget.initialData!['name'] ?? "";
+      _phoneController.text = widget.initialData!['phone'] ?? "";
+    }
+    _loadCurrentData(); // Fetch silently in background to ensure it's up to date
   }
 
   _loadCurrentData() async {
-    final uid = FirebaseAuth.instance.currentUser!.uid;
-    final doc =
-        await FirebaseFirestore.instance.collection('users').doc(uid).get();
-    if (doc.exists) {
-      setState(() {
-        _nameController.text = doc.data()?['name'] ?? "";
-        _phoneController.text = doc.data()?['phone'] ?? "";
-      });
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+
+    try {
+      final doc =
+          await FirebaseFirestore.instance.collection('users').doc(uid).get();
+      if (doc.exists && mounted) {
+        setState(() {
+          _nameController.text = doc.data()?['name'] ?? _nameController.text;
+          _phoneController.text = doc.data()?['phone'] ?? _phoneController.text;
+        });
+      }
+    } catch (e) {
+      // Ignore silent background error
     }
   }
 

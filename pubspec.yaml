@@ -2,7 +2,7 @@ name: hantikaab
 description: "Business management and invoicing application."
 publish_to: 'none'
 
-version: 5.5.5+103
+version: 5.5.5+115
 
 environment:
   sdk: '>=3.2.3 <4.0.0'
@@ -68,6 +68,7 @@ dependencies:
   flutter_rating_bar: ^4.0.1
   share_plus: ^12.0.1
   carousel_slider: ^5.1.2
+  image_cropper: ^12.1.0
 
 dev_dependencies:
   flutter_test:

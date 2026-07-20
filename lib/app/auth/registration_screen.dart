@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
+import 'package:hantikaab/app/services/api_service.dart';
 import 'package:hantikaab/app/utils/phone_utils.dart';
 import 'package:provider/provider.dart';
 import 'package:hantikaab/app/auth/authprovider.dart';
@@ -43,26 +44,8 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
 
   // --- DATA LISTS ---
   List<String> _allCurrencies = ["USD", "SLSH", "SOS", "KES", "FRANC", "ETB"];
-  final List<String> _businessTypes = [
-    "Retail (Tafaariiq)",
-    "Wholesale (Jumlad)",
-    "General Trading (Ganacsi Guud)",
-    "Grocery / Supermarket (Bakaar)",
-    "Pharmacy (Farmashiye)",
-    "Restaurant / Cafe (Maqaaxi)",
-    "Hotel / Hospitality",
-    "Electronics (Koronto)",
-    "Mobile & Accessories (Mobiles)",
-    "Clothing / Fashion (Dhar)",
-    "Beauty / Salon (Qurxinta)",
-    "Hardware (Qalabka Dhismaha)",
-    "Furniture (Alaabta Guriga)",
-    "Stationery (Qalab Xafiis)",
-    "Auto Parts / Garage (Gareesh)",
-    "Money Exchange (Xawaalad)",
-    "Service (Adeeg)",
-    "Other (Kuwa kale)"
-  ];
+  // This will now hold the full objects from Firestore
+  List<Map<String, dynamic>> _businessTypes = [];
 
   final Color _primaryColor = const Color(0xFF0D47A1);
   final Color _accentColor = const Color(0xFF1565C0);
@@ -74,7 +57,30 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
   void initState() {
     super.initState();
     _sendOtp();
-    _fetchCurrencies(); // 🔥 Fetch on load
+    _fetchCurrencies();
+    _fetchBusinessTypes(); // 🔥 Load your 151 types
+  }
+
+  Future<void> _fetchBusinessTypes() async {
+    try {
+      final snap = await FirebaseFirestore.instance.collection('nam5').get();
+
+      if (snap.docs.isNotEmpty) {
+        final types = snap.docs.map((doc) => doc.data()).toList();
+
+        types.sort((a, b) {
+          String nameA = a['name']?['en'] ?? '';
+          String nameB = b['name']?['en'] ?? '';
+          return nameA.compareTo(nameB);
+        });
+
+        setState(() {
+          _businessTypes = types;
+        });
+      }
+    } catch (e) {
+      debugPrint('Error fetching business types: $e');
+    }
   }
 
   // 🔥 1. FETCH DYNAMIC CURRENCIES
@@ -253,75 +259,23 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
       // IF WE ARE HERE, IT IS SAFE TO CREATE A NEW ACCOUNT
       // =======================================================================
 
-      // A. Create "Fake Email" Credential for Password Login later
-      final email = PhoneUtils.makeEmail(widget.initialPhone);
-      final cred = EmailAuthProvider.credential(
-          email: email, password: _passwordController.text);
-      try {
-        await user.linkWithCredential(cred);
-      } catch (e) {
-        // Ignore if already linked
-      }
-
-      // B. Prepare Data
-      String storeId = user.uid; // Use UID as StoreID
-      String readableId = await _generateNextReadableId();
+      // Registration now goes through the backend, which creates users/stores/
+      // settings AND the missing "Main Branch" warehouse, and links the phone
+      // credential authoritatively via the Admin SDK.
       String address = _addressController.text.isEmpty
           ? "Hargeisa"
           : _addressController.text;
 
-      final batch = db.batch();
-
-      // C. CREATE USER
-      batch.set(db.collection('users').doc(user.uid), {
-        'name': _nameController.text,
-        'email': email,
-        'phone': widget.initialPhone,
-        'role': 'admin',
-        'storeId': storeId,
-        'status': 'approved',
-        'createdAt': FieldValue.serverTimestamp(),
-      });
-
-      // D. CREATE STORE (With Trial & IDs)
-      batch.set(db.collection('stores').doc(storeId), {
-        'storeId': storeId,
-        'readableId': readableId,
-        'name': _businessNameController.text,
-        'storeName': _businessNameController.text, // Compatibility
-        'type': _selectedType,
-        'category': _selectedType,
-        'currencies': _selectedCurrencies,
-        'primaryCurrency': _selectedCurrencies.first,
-        'ownerId': user.uid,
-        'phone': widget.initialPhone,
-        'storePhone': widget.initialPhone, // Required for settings
-        'address': address,
-        'storeAddress': address, // Required for settings
-        'createdAt': FieldValue.serverTimestamp(),
-        // Trial Logic
-        'subscriptionType': 'trial',
-        'status': 'trial',
-        'subscriptionExpiryDate':
-            Timestamp.fromDate(DateTime.now().add(const Duration(days: 2))),
-      });
-
-      // E. CREATE SETTINGS (Fixes Infinite Loading)
-      DocumentReference settingsRef = db.collection('settings').doc();
-      batch.set(settingsRef, {
-        'storeId': storeId,
-        'storeName': _businessNameController.text,
-        'name': _businessNameController.text,
-        'storePhone': widget.initialPhone,
-        'storeAddress': address,
-        'currencies': _selectedCurrencies,
-        'language': 'en',
-        'isDarkMode': false,
-        'invoiceTemplate': 'default',
-        'updatedAt': FieldValue.serverTimestamp(),
-      });
-
-      await batch.commit();
+      await Provider.of<ApiService>(context, listen: false).registerStore(
+        phone: widget.initialPhone,
+        password: _passwordController.text,
+        name: _nameController.text,
+        businessName: _businessNameController.text,
+        address: address,
+        businessType: _selectedType!,
+        uid: user.uid,
+        currencies: _selectedCurrencies,
+      );
 
       // F. Finish
       if (mounted) {
@@ -630,12 +584,22 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
           const SizedBox(height: 15),
           DropdownButtonFormField<String>(
             value: _selectedType,
-            items: _businessTypes
-                .map((t) => DropdownMenuItem(
-                    value: t,
-                    child: Text(t, style: GoogleFonts.poppins(fontSize: 14))))
-                .toList(),
-            onChanged: (v) => setState(() => _selectedType = v!),
+            hint: Text(_t("Select Business Type", "Dooro Nooca Ganacsiga")),
+            items: _businessTypes.map((type) {
+              // Automatically picks Somali or English from your 'nam5' data
+              String name = _isSomali
+                  ? (type['name']['so'] ?? type['name']['en'])
+                  : type['name']['en'];
+
+              // Use the English string name as the value to match the Web platform's flat structure
+              String valueStr = type['name']['en']?.toString() ?? name;
+
+              return DropdownMenuItem<String>(
+                value: valueStr,
+                child: Text(name, style: GoogleFonts.poppins(fontSize: 14)),
+              );
+            }).toList(),
+            onChanged: (v) => setState(() => _selectedType = v),
             validator: (v) => v == null
                 ? _t("Please select a type", "Fadlan dooro nooc")
                 : null,

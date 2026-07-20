@@ -9,6 +9,7 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:hantikaab/app/auth/authprovider.dart';
+import 'package:hantikaab/app/providers/brach.dart';
 import 'package:hantikaab/app/services/api_service.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -50,6 +51,8 @@ class _IncomeExpensesScreenState extends State<IncomeExpensesScreen> {
   bool _isLoadingMore = false;
   bool _hasMoreData = true;
 
+  String _currentBranchId = ''; // 🔥 ADDED: Track active location
+
   late Future<IncomeExpensePageData> _pageDataFuture;
 
   final Map<String, String> _dateFilterMap = {
@@ -63,11 +66,22 @@ class _IncomeExpensesScreenState extends State<IncomeExpensesScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+
+    // 🔥 ISOLATED HISTORY: Listen to active branch!
+    final activeBranchId =
+        Provider.of<BranchProvider>(context).currentBranch?.id ?? 'all';
+
     if (_isInit) {
+      _currentBranchId = activeBranchId;
       _apiService = Provider.of<ApiService>(context, listen: false);
       _settingsStream = _apiService.getSettingsStream();
       _updateDateRange();
       _isInit = false;
+    } else if (_currentBranchId != activeBranchId) {
+      // 🔥 Refresh instantly if Admin switches locations
+      _currentBranchId = activeBranchId;
+      _transactionLimit = 10;
+      _fetchData();
     }
   }
 
@@ -159,11 +173,13 @@ class _IncomeExpensesScreenState extends State<IncomeExpensesScreen> {
     final currency = _selectedCurrency;
 
     final List<dynamic> results = await Future.wait<dynamic>([
-      _apiService.getFinanceOverview(_startDate, _endDate, currency),
+      // 🔥 Passed branchId to all API calls to isolate data
+      _apiService.getFinanceOverview(_startDate, _endDate, currency,
+          branchId: _currentBranchId),
       _apiService.getFinanceIncomeData(_startDate, _endDate, currency,
-          limit: _transactionLimit),
+          limit: _transactionLimit, branchId: _currentBranchId),
       _apiService.getFinanceExpensesData(_startDate, _endDate, currency,
-          limit: _transactionLimit),
+          limit: _transactionLimit, branchId: _currentBranchId),
     ]);
 
     final incomeData = results[1] as FinanceIncomeData;
@@ -218,6 +234,8 @@ class _IncomeExpensesScreenState extends State<IncomeExpensesScreen> {
     final authProvider = Provider.of<AppAuthProvider>(context);
     final userRole = authProvider.user?.role ?? 'user';
     final isAllowed = ['admin', 'manager', 'cashier'].contains(userRole);
+    final isAdminOrManager =
+        userRole == 'admin' || userRole == 'manager'; // 🔥 ADDED THIS
 
     return Scaffold(
       backgroundColor:
@@ -383,7 +401,8 @@ class _IncomeExpensesScreenState extends State<IncomeExpensesScreen> {
                                 ),
                               ),
                             ),
-                            _buildSliverBody(snapshot, isDarkMode),
+                            _buildSliverBody(snapshot, isDarkMode,
+                                isAdminOrManager), // 🔥 Passed it down
                           ],
                         );
                       },
@@ -441,8 +460,9 @@ class _IncomeExpensesScreenState extends State<IncomeExpensesScreen> {
     );
   }
 
-  Widget _buildSliverBody(
-      AsyncSnapshot<IncomeExpensePageData> snapshot, bool isDarkMode) {
+  Widget _buildSliverBody(AsyncSnapshot<IncomeExpensePageData> snapshot,
+      bool isDarkMode, bool isAdminOrManager) {
+    // 🔥 Added parameter
     if (snapshot.connectionState == ConnectionState.waiting &&
         !snapshot.hasData) {
       return const SliverToBoxAdapter(child: _SkeletonView());
@@ -475,7 +495,7 @@ class _IncomeExpensesScreenState extends State<IncomeExpensesScreen> {
             const SizedBox(height: 24),
             _SectionHeader(title: "Overview"),
             const SizedBox(height: 12),
-            _buildKpiGrid(kpis, isDarkMode), // Fixed Grid
+            _buildKpiGrid(kpis, isDarkMode, isAdminOrManager), // 🔥 PASSED FLAG
             const SizedBox(height: 24),
             _SectionHeader(title: "Analytics"),
             const SizedBox(height: 12),
@@ -551,7 +571,9 @@ class _IncomeExpensesScreenState extends State<IncomeExpensesScreen> {
     }
   }
 
-  Widget _buildKpiGrid(FinanceKPIs kpis, bool isDarkMode) {
+  // 🔥 UPDATED TO ACCEPT FLAG
+  Widget _buildKpiGrid(
+      FinanceKPIs kpis, bool isDarkMode, bool isAdminOrManager) {
     final netColor = kpis.netProfit >= 0 ? Colors.green : Colors.red;
     final prefix = _getCurrencyPrefix(_selectedCurrency);
 
@@ -565,21 +587,27 @@ class _IncomeExpensesScreenState extends State<IncomeExpensesScreen> {
           Colors.green,
           isHighlight: true // Flag to enable colored BG
           ),
-      _MetricCardData(
-          "Total Expenses",
-          "$prefix${_formatNumber(kpis.totalExpenses, compact: true)}",
-          kpis.totalExpenses,
-          Ionicons.arrow_down_circle,
-          Colors.red,
-          isHighlight: true),
-      _MetricCardData(
-          "Net Profit",
-          "$prefix${_formatNumber(kpis.netProfit, compact: true)}",
-          kpis.netProfit,
-          Ionicons.wallet,
-          netColor,
-          isHighlight: true),
     ];
+
+    // 🔥 HIDE EXPENSES AND PROFIT FROM STANDARD USERS
+    if (isAdminOrManager) {
+      metrics.addAll([
+        _MetricCardData(
+            "Total Expenses",
+            "$prefix${_formatNumber(kpis.totalExpenses, compact: true)}",
+            kpis.totalExpenses,
+            Ionicons.arrow_down_circle,
+            Colors.red,
+            isHighlight: true),
+        _MetricCardData(
+            "Net Profit",
+            "$prefix${_formatNumber(kpis.netProfit, compact: true)}",
+            kpis.netProfit,
+            Ionicons.wallet,
+            netColor,
+            isHighlight: true),
+      ]);
+    }
 
     // 2. Dynamic Accounts (Merge API data with Expected methods)
     final expectedMethods = _getExpectedMethods(_selectedCurrency);

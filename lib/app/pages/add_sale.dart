@@ -9,6 +9,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_vector_icons/flutter_vector_icons.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:hantikaab/app/pages/quick_pick_modal.dart';
+import 'package:hantikaab/app/providers/brach.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:printing/printing.dart';
@@ -134,12 +136,23 @@ class AddSalePage extends StatefulWidget {
 class _AddSalePageState extends State<AddSalePage> {
   // --- Services ---
   late ApiService _apiService;
-  late StoreSettings _storeSettings;
+  // Give it a safe default so the UI can render instantly
+  StoreSettings _storeSettings = StoreSettings(currencies: ['USD']);
+
   bool _isInitialized = false;
+
+  // 🔥 FIXED: Set to false so the UI shows INSTANTLY! No full-page blocking!
   bool _isLoading = false;
 
   // --- State ---
-  late SaleTransaction _transaction;
+  // 🔥 FIXED: Initialized immediately so the UI never crashes while waiting for the background load.
+  SaleTransaction _transaction = SaleTransaction(
+    storeId: '',
+    currency: 'USD',
+    createdAt: Timestamp.now(),
+    items: [],
+    paymentDetails: [],
+  );
   final List<CartItemWrapperLocal> _cartItems = [];
   String? _loadedDraftId;
 
@@ -248,14 +261,17 @@ class _AddSalePageState extends State<AddSalePage> {
       if (mounted) {
         setState(() {
           _storeSettings = settings;
-          _initializeTransaction();
 
-          // --- NEW: Process Incoming Products from Inventory ---
-          if (widget.preSelectedProducts != null &&
-              widget.preSelectedProducts!.isNotEmpty) {
-            _loadPreSelectedItems();
+          // Only initialize transaction on the very first background load
+          if (!_isInitialized) {
+            _initializeTransaction();
+
+            // Process Incoming Products
+            if (widget.preSelectedProducts != null &&
+                widget.preSelectedProducts!.isNotEmpty) {
+              _loadPreSelectedItems();
+            }
           }
-          // ----------------------------------------------------
 
           _isInitialized = true;
         });
@@ -263,15 +279,15 @@ class _AddSalePageState extends State<AddSalePage> {
     } catch (e) {
       if (mounted) {
         setState(() {
-          _storeSettings = StoreSettings();
-          _initializeTransaction();
+          _storeSettings = StoreSettings(currencies: ['USD']); // Safe fallback
 
-          // --- NEW: Fallback Process Incoming Products from Inventory ---
-          if (widget.preSelectedProducts != null &&
-              widget.preSelectedProducts!.isNotEmpty) {
-            _loadPreSelectedItems();
+          if (!_isInitialized) {
+            _initializeTransaction();
+            if (widget.preSelectedProducts != null &&
+                widget.preSelectedProducts!.isNotEmpty) {
+              _loadPreSelectedItems();
+            }
           }
-          // -------------------------------------------------------------
 
           _isInitialized = true;
         });
@@ -292,35 +308,9 @@ class _AddSalePageState extends State<AddSalePage> {
   }
 
   // --- NEW: Helper to convert Products to Cart Items ---
-  void _loadPreSelectedItems() {
+  Future<void> _loadPreSelectedItems() async {
     for (var product in widget.preSelectedProducts!) {
-      // 1. Skip if out of stock (Optional logic, currently allows it but warns elsewhere)
-      // if (product.quantity <= 0) continue;
-
-      // 2. Get price based on the initialized transaction currency
-      // Uses the currency set in _initializeTransaction from settings
-      double price =
-          (product.salePrices[_transaction.currency] as num?)?.toDouble() ??
-              0.0;
-      double cost = (product.costPrices['USD'] as num?)?.toDouble() ?? 0.0;
-
-      // 3. Add to cart
-      _cartItems.add(CartItemWrapperLocal(
-          id:
-              "${DateTime.now().millisecondsSinceEpoch}_${product.id}", // Unique ID
-          productId: product.id,
-          productName: product.name,
-          qty: 1.0, // Default to 1
-          price: price,
-          discount: 0.0,
-          maxStock: product.quantity,
-          costPrice: cost,
-          warehouseName: product.warehouseName ?? 'Main',
-          isManualPrice:
-              price <= 0, // Mark as manual if price is 0 so user notices
-          selectedVariants:
-              null // Defaults (variants handled if user manually adds via search)
-          ));
+      await _safeAddToCart(product, {});
     }
   }
 
@@ -447,7 +437,20 @@ class _AddSalePageState extends State<AddSalePage> {
 
     // 5. Send Sale to API
     try {
-      final response = await _apiService.saveSaleTransaction(_transaction);
+      // 🔥 LEDGER ISOLATION: Get the active branch ID with correct capital letters
+      final branchProv = Provider.of<BranchProvider>(context, listen: false);
+      if (!branchProv.isTransactable) {
+        setState(() => _isLoading = false);
+        return _showSnack(
+            "Please select a specific branch before completing a sale.",
+            Colors.red);
+      }
+      final activeBranchId = branchProv.currentBranch!.id;
+
+      final response = await _apiService.saveSaleTransaction(_transaction,
+          branchId: activeBranchId // ✅ Correctly camelCased!
+          );
+
       final saleId = response['id'] ?? 'unknown_id';
       final invoiceId = response['invoiceId'] ?? 'INV';
 
@@ -1034,6 +1037,27 @@ class _AddSalePageState extends State<AddSalePage> {
     );
   }
 
+  void _openQuickPickModal() {
+    // 🔥 LEDGER ISOLATION: Use the actively selected branch, not the user's static assignment
+    final branchProv = Provider.of<BranchProvider>(context, listen: false);
+    final activeBranchId = branchProv.currentBranch?.id ?? 'all';
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => QuickPickModal(
+        invoiceCurrency: _transaction.currency,
+        branchId: activeBranchId, // 🔥 PASSED TO WIDGET
+        onAddItems: (List<QuickPickItem> selectedItems) async {
+          for (var item in selectedItems) {
+            await _safeAddToCart(item.product, {}, qty: item.qty.toDouble());
+          }
+        },
+      ),
+    );
+  }
+
   // 🔥 Helper for Debt Popup (Replaces Bad Alert)
   Future<void> _showDebtCustomerInputSheet() async {
     final nameCtrl = TextEditingController(
@@ -1199,8 +1223,7 @@ class _AddSalePageState extends State<AddSalePage> {
 
   @override
   Widget build(BuildContext context) {
-    if (!_isInitialized)
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    // Completely delete those two lines. The UI will now load instantly!
 
     return WillPopScope(
       onWillPop: _onWillPop,
@@ -1479,8 +1502,16 @@ class _AddSalePageState extends State<AddSalePage> {
     }
     setState(() => _isLoading = true);
     try {
+      // 🔥 LEDGER ISOLATION: Get the active branch ID
+      final activeBranchId = Provider.of<BranchProvider>(context, listen: false)
+              .currentBranch
+              ?.id ??
+          'all';
+
       final draftData = {
         'id': _loadedDraftId,
+        'branchId':
+            activeBranchId, // 🔥 PAYLOAD PARITY: Maps draft to specific warehouse
         'customer': _selectedCustomer != null
             ? {
                 'id': _selectedCustomer!.id,
@@ -1564,8 +1595,24 @@ class _AddSalePageState extends State<AddSalePage> {
     });
   }
 
+  // 🧠 SMART PRICE CHECKER: Asks for price one-by-one if missing
+  Future<void> _safeAddToCart(Product product, Map<String, String> variants,
+      {double qty = 1.0}) async {
+    double price =
+        (product.salePrices[_transaction.currency] as num?)?.toDouble() ?? 0.0;
+
+    if (price <= 0) {
+      final enteredPrice = await _showManualPriceDialog(product.name);
+      if (enteredPrice == null || enteredPrice <= 0) return; // User canceled
+      price = enteredPrice;
+    }
+
+    await _addItemToCart(product, variants,
+        manualPriceOverride: price, initialQty: qty);
+  }
+
   Future<void> _addItemToCart(Product product, Map<String, String> variants,
-      {double? manualPriceOverride}) async {
+      {double? manualPriceOverride, double initialQty = 1.0}) async {
     if (product.quantity <= 0) {
       _showSnack("${product.name} is Out of Stock!", Colors.red);
       return;
@@ -1581,11 +1628,14 @@ class _AddSalePageState extends State<AddSalePage> {
           id: DateTime.now().millisecondsSinceEpoch.toString(),
           productId: product.id,
           productName: product.name,
-          qty: 1.0,
+          qty: initialQty, // 🔥 FIX: Uses passed quantity
           price: price,
           discount: 0.0,
           maxStock: product.quantity,
-          costPrice: (product.costPrices['USD'] as num?)?.toDouble() ?? 0.0,
+          costPrice:
+              (product.costPrices[_transaction.currency] as num?)?.toDouble() ??
+                  (product.costPrices['USD'] as num?)?.toDouble() ??
+                  0.0,
           warehouseName: product.warehouseName ?? 'Main',
           isManualPrice: isManual,
           selectedVariants: variants));
@@ -1732,32 +1782,64 @@ class _AddSalePageState extends State<AddSalePage> {
   }
 
   Widget _buildSearchHeader() {
-    return InkWell(
-      onTap: _showProductSearch,
-      child: Container(
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-            color: _surfaceColor,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: _primaryColor.withOpacity(0.5))),
-        child: Row(
-          children: [
-            Icon(Ionicons.search, color: _primaryColor),
-            const SizedBox(width: 12),
-            Text("Search products...",
-                style: GoogleFonts.poppins(color: Colors.grey)),
-            const Spacer(),
-            IconButton(
-                icon: const Icon(Ionicons.add_circle,
-                    color: Colors.green, size: 28),
-                onPressed: () => _navigateAndCreateProduct(),
-                tooltip: "Add Product"),
-            InkWell(
-                onTap: _openScanner,
-                child: const Icon(Ionicons.scan, color: Colors.black))
-          ],
+    return Row(
+      children: [
+        // 1. Existing Search Bar (Wrapped in Expanded)
+        Expanded(
+          child: InkWell(
+            onTap: _showProductSearch,
+            child: Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                  color: _surfaceColor,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: _primaryColor.withOpacity(0.5))),
+              child: Row(
+                children: [
+                  Icon(Ionicons.search, color: _primaryColor),
+                  const SizedBox(width: 12),
+                  Text("Search products...",
+                      style: GoogleFonts.poppins(color: Colors.grey)),
+                  const Spacer(),
+                  InkWell(
+                      onTap: _openScanner,
+                      child: const Icon(Ionicons.scan, color: Colors.black))
+                ],
+              ),
+            ),
+          ),
         ),
-      ),
+        const SizedBox(width: 10),
+
+        // 2. NEW: Quick Pick Browse Button & Add Product
+        IconButton(
+            icon:
+                const Icon(Ionicons.add_circle, color: Colors.green, size: 40),
+            onPressed: () => _navigateAndCreateProduct(),
+            tooltip: "Add Product"),
+        const SizedBox(width: 8),
+        InkWell(
+          onTap: _openQuickPickModal,
+          child: Container(
+            height: 52,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            decoration: BoxDecoration(
+              color: _primaryColor.withOpacity(0.1),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: _primaryColor, width: 2),
+            ),
+            child: Row(
+              children: [
+                Icon(Ionicons.grid_outline, color: _primaryColor),
+                const SizedBox(width: 6),
+                Text("Browse",
+                    style: GoogleFonts.poppins(
+                        fontWeight: FontWeight.bold, color: _primaryColor)),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 

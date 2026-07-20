@@ -12,6 +12,8 @@ import 'package:hantikaab/app/screens/models/appmodel.dart'; // Ensure Product m
 
 // --- Timestamp Helper ---
 Timestamp _timestampFromJson(dynamic json) {
+  if (json == null)
+    return Timestamp.now(); // 🔥 Fix: Handles the "pre-sync" null state
   if (json is Timestamp) return json;
   if (json is String) {
     try {
@@ -21,7 +23,8 @@ Timestamp _timestampFromJson(dynamic json) {
     }
   }
   if (json is Map && json.containsKey('_seconds')) {
-    return Timestamp(json['_seconds'], json['_nanoseconds'] ?? 0);
+    return Timestamp(
+        json['_seconds'] as int, (json['_nanoseconds'] ?? 0) as int);
   }
   return Timestamp.now();
 }
@@ -226,34 +229,40 @@ class _NotificationScreenState extends State<NotificationScreen> {
 
   void _initializeStream() {
     if (_storeId.isEmpty) {
-      _notificationsStream = Stream.value([]);
-    } else {
-      _notificationsStream = FirebaseFirestore.instance
-          .collection('notifications')
-          .orderBy('createdAt', descending: true)
-          .limit(50)
-          .snapshots()
-          .map((snapshot) {
-        return snapshot.docs
-            .map((doc) {
-              final data = doc.data();
-              bool isForMe = false;
-              if (data['targetType'] == 'all') isForMe = true;
-              if (data['targetStores'] is List &&
-                  (data['targetStores'] as List).contains(_storeId)) {
-                isForMe = true;
-              }
-              if (data['storeId'] == _storeId) isForMe = true;
-
-              if (!isForMe) return null;
-
-              bool isReadLocally = _readIds.contains(doc.id);
-              return AppNotification.fromFirestore(doc, isReadLocally);
-            })
-            .whereType<AppNotification>()
-            .toList();
-      });
+      setState(() => _notificationsStream = Stream.value([]));
+      return;
     }
+
+    // We fetch broadly and filter in the map to prevent "Missing Index" errors
+    final stream = FirebaseFirestore.instance
+        .collection('notifications')
+        .orderBy('createdAt', descending: true)
+        .limit(40)
+        .snapshots()
+        .map((snapshot) {
+      return snapshot.docs
+          .map((doc) {
+            final data = doc.data();
+            final targetType = data['targetType'] ?? 'all';
+            final targetStores = data['targetStores'] as List? ?? [];
+            final docStoreId = data['storeId'] ?? '';
+
+            bool isForMe = (targetType == 'all' ||
+                targetStores.contains(_storeId) ||
+                docStoreId == _storeId);
+
+            if (!isForMe) return null;
+
+            bool isReadLocally = _readIds.contains(doc.id);
+            return AppNotification.fromFirestore(doc, isReadLocally);
+          })
+          .whereType<AppNotification>()
+          .toList();
+    });
+
+    setState(() {
+      _notificationsStream = stream;
+    });
   }
 
   @override
@@ -267,6 +276,15 @@ class _NotificationScreenState extends State<NotificationScreen> {
       body: StreamBuilder<List<AppNotification>>(
         stream: _notificationsStream,
         builder: (context, snapshot) {
+          if (snapshot.hasError) {
+            return Center(
+                child: Padding(
+              padding: const EdgeInsets.all(24.0),
+              child:
+                  Text('Error: ${snapshot.error}', textAlign: TextAlign.center),
+            ));
+          }
+
           if (snapshot.connectionState == ConnectionState.waiting) {
             return const Center(child: CircularProgressIndicator());
           }

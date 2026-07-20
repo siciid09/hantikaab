@@ -1,5 +1,8 @@
 import 'dart:convert';
 import 'dart:async';
+import 'package:hantikaab/app/pages/edit/editpro.dart'; // Ensure this import exists for the Cart feature
+import 'package:hantikaab/app/pages/add_sale.dart';
+import 'package:hantikaab/app/providers/brach.dart'; // 🔥 ADDED: For Localized Stock View
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -110,16 +113,28 @@ class _InventoryScreenState extends State<InventoryScreen> {
     });
   }
 
+  // 🔥 ADDED: Track the active location ID
+  String _currentBranchId = '';
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _apiService = Provider.of<ApiService>(context, listen: false);
+
+    // 🔥 LOCALIZED STOCK: Listen to the warehouse dropdown!
+    final activeBranchId =
+        Provider.of<BranchProvider>(context).currentBranch?.id ?? 'all';
+
     if (!_isDataLoaded) {
-      _apiService = Provider.of<ApiService>(context, listen: false);
-      // Fix #5: Initialize Futures here to prevent null errors
+      _currentBranchId = activeBranchId;
       _categoriesFuture = _apiService.getCategories();
       _loadSettings();
       _refreshAllData();
       _isDataLoaded = true;
+    } else if (_currentBranchId != activeBranchId) {
+      // If an Admin switches warehouses, refresh the inventory instantly!
+      _currentBranchId = activeBranchId;
+      _refreshAllData();
     }
   }
 
@@ -155,14 +170,16 @@ class _InventoryScreenState extends State<InventoryScreen> {
     _fetchDashboardCache();
 
     setState(() {
-      _kpisFuture = _apiService.getProductsKPIs();
-      _categoriesFuture = _apiService.getCategories(); // Refresh categories
+      _kpisFuture = _apiService.getProductsKPIs(
+          branchId: _currentBranchId); // 🔥 Passed Location
+      _categoriesFuture = _apiService.getCategories();
 
       // Analytics for Smart Card
       final statsResult = _apiService.getAnalyticsPageData(
         DateTime.now().subtract(const Duration(days: 30)),
         DateTime.now(),
         _selectedCurrency,
+        branchId: _currentBranchId, // 🔥 Passed Location
       );
       _statsFuture = Future.value(statsResult);
     });
@@ -172,7 +189,10 @@ class _InventoryScreenState extends State<InventoryScreen> {
   Future<void> _fetchDashboardCache() async {
     try {
       final result = await _apiService.getPaginatedProducts(
-          limit: 50, page: 1, currency: '');
+          limit: 50,
+          page: 1,
+          currency: '',
+          branchId: _currentBranchId); // 🔥 Passed Location
       if (mounted) {
         setState(() => _dashboardCache = result.products);
       }
@@ -214,6 +234,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
         descending: _sortDesc,
         category: _categoryFilter == 'Dhammaan' ? null : _categoryFilter,
         searchQuery: _searchController.text,
+        branchId: _currentBranchId, // 🔥 Passed Location
       );
 
       if (mounted) {
